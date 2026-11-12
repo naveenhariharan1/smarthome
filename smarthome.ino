@@ -378,7 +378,7 @@ bool sendAudioAndProcessWakeWord() {
     return false;
   }
 
-  http.setTimeout(30000);
+  http.setTimeout(120000);
   http.addHeader("Content-Type", "audio/wav");
 
   Serial.println("[HTTP] Sending WAV audio to Smart Home Server...");
@@ -470,11 +470,18 @@ bool sendAudioAndProcessWakeWord() {
     const char* unit = result["unit"] | "";
     Serial.printf("[SENSOR RESULT] %s: %.1f %s\n", parameter, value, unit);
   }
-  else {
-    Serial.printf("[GENERAL RESPONSE] Result type: %s\n", type);
+  else if (strcmp(type, "general_query") == 0) {
+    const char* answer = result["answer"] | "No AI answer received.";
+
+    Serial.println("\n========== AI RESPONSE ==========");
+    Serial.println(answer);
+    Serial.println("=================================");
+}
+else {
+    Serial.printf("[UNKNOWN RESPONSE] Result type: %s\n", type);
     serializeJsonPretty(result, Serial);
     Serial.println();
-  }
+}
 
   Serial.println("==========================================================\n");
   http.end();

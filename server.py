@@ -14,6 +14,19 @@ logger = logging.getLogger("SmartHomeVoiceServer")
 
 load_dotenv()
 API_KEY = os.getenv("ASSEMBLYAI_API_KEY")
+OPENAI_BASE_URL = os.getenv(
+    "OPENAI_BASE_URL",
+    "http://127.0.0.1:1234/v1"
+)
+
+OPENAI_MODEL = os.getenv("OPENAI_MODEL")
+
+from openai import AsyncOpenAI
+
+openai_client = AsyncOpenAI(
+    api_key="lm-studio",
+    base_url=OPENAI_BASE_URL
+)
 
 if not API_KEY:
     logger.warning("ASSEMBLYAI_API_KEY is not set in .env. Running with mock/fallback support for testing.")
@@ -176,6 +189,7 @@ def classify_text(text: str) -> dict:
             "transcript": original,
         }
 
+ 
     sensor_terms = {
         "temperature": ("temperature", "hot", "cold"),
         "humidity": ("humidity", "moisture"),
@@ -183,7 +197,10 @@ def classify_text(text: str) -> dict:
     }
 
     for parameter, terms in sensor_terms.items():
-        if any(term in clean for term in terms):
+        if any(
+            re.search(r"\b" + re.escape(term) + r"\b", clean)
+            for term in terms
+        ):
             reading = sensor_data.get(parameter)
 
             if reading is None:
@@ -206,6 +223,36 @@ def classify_text(text: str) -> dict:
         "question": original,
     }
 
+
+async def generate_general_answer(question: str) -> str:
+    """
+    Sends a general question to OpenAI
+    and returns the generated answer.
+    """
+
+    if not OPENAI_MODEL:
+        return "The local AI model is not configured."
+
+    try:
+        response = await openai_client.responses.create(
+            model=OPENAI_MODEL,
+            instructions=(
+                "You are the voice assistant for a smart home. "
+                "Answer general knowledge questions clearly and "
+                "concisely. Keep answers suitable for spoken output. "
+                "Usually answer in 2 to 4 sentences. "
+                "Never invent sensor readings or claim that a "
+                "device has been controlled."
+            ),
+            input=question,
+            max_output_tokens=200,
+        )
+
+        return response.output_text.strip()
+
+    except Exception:
+        logger.exception("OpenAI answer generation failed.")
+        return "Sorry, I couldn't generate an answer right now."
 
 @app.get("/health")
 def health():
@@ -264,6 +311,13 @@ async def receive_voice(
             }
         else:
             result = classify_text(command)
+
+            if result.get("type") == "general_query":
+                answer = await generate_general_answer(
+                 result["question"]
+                    )
+
+                result["answer"] = answer
 
         return {
             "success": True,
