@@ -61,7 +61,8 @@ const int NUM_DEVICES = 5;
 // --- Sensor GPIOs ---
 #define DHT_PIN         5
 #define DHT_TYPE        DHT22
-#define PIR_PIN         6
+#define TRIG_PIN        6               // Ultrasonic Trigger (GPIO 6, replaces PIR)
+#define ECHO_PIN        3               // Ultrasonic Echo (GPIO 3)
 #define MQ2_PIN         7
 #define MQ2_ADC_CHANNEL ADC_CHANNEL_6   // GPIO7 → ADC1_CH6
 
@@ -72,7 +73,7 @@ const int NUM_DEVICES = 5;
 #define TEMP_HIGH_C        35.0f   // °C  → temperature risk
 #define HUMIDITY_HIGH_PCT  80.0f   // %   → humidity risk (condensation / mould)
 #define MQ2_RISK_ADC       2000    // 0–4095 ADC raw → gas/smoke risk
-#define PIR_RISK_STATE     1       // 1 = motion detected
+#define DISTANCE_RISK_CM   30      // cm  → proximity alert if distance < 30 cm
 
 // ============================================================
 //  AUDIO / VAD SETTINGS
@@ -108,13 +109,11 @@ DHT dht(DHT_PIN, DHT_TYPE);
 // --- Sensor state ---
 float         g_temperature = NAN;
 float         g_humidity    = NAN;
-int           g_motion      = 0;
+long          g_distanceCm  = -1;       // Ultrasonic distance in cm (-1 = out of range)
 int           g_gasRaw      = 0;
 
 // --- Sensor timing ---
 unsigned long lastDHT   = 0;
-unsigned long lastPIR   = 0;
-unsigned long lastMQ2   = 0;
 unsigned long lastPrint = 0;
 
 // ============================================================
@@ -245,41 +244,39 @@ bool readAdcSample(uint16_t &sample, uint32_t timeoutMs) {
 }
 
 // ============================================================
-//  SENSOR READING  (called every loop iteration, non-blocking)
+//  SENSOR READING  (executed on Core 0 in background task)
 // ============================================================
 void readSensors() {
   unsigned long now = millis();
 
-  // DHT22: read every 2 s (sensor minimum)
-  if (now - lastDHT >= 2000) {
-    lastDHT       = now;
-    g_temperature = dht.readTemperature();
-    g_humidity    = dht.readHumidity();
-  }
+  // 1. Ultrasonic Distance Measurement (every 200 ms)
+  static unsigned long lastUltra = 0;
+  if (now - lastUltra >= 200) {
+    lastUltra = now;
+    digitalWrite(TRIG_PIN, LOW);
+    delayMicroseconds(2);
+    digitalWrite(TRIG_PIN, HIGH);
+    delayMicroseconds(10);
+    digitalWrite(TRIG_PIN, LOW);
 
-  // PIR: sample every 100 ms, require two consecutive HIGH reads to suppress glitches
-  if (now - lastPIR >= 100) {
-    lastPIR = now;
-    static int pirCount = 0;
-    int raw = digitalRead(PIR_PIN);
-    if (raw == HIGH) {
-      pirCount++;
-      if (pirCount >= 2) g_motion = 1;  // confirmed motion
+    long duration = pulseIn(ECHO_PIN, HIGH, 25000); // 25ms timeout (~4 meters max)
+    if (duration > 0) {
+      g_distanceCm = (long)(duration * 0.034 / 2);
     } else {
-      pirCount = 0;
-      g_motion = 0;
+      g_distanceCm = -1; // Out of range or no echo
     }
   }
 
-#if !ENABLE_MIC
-  // MQ-2: if continuous ADC is disabled, read via analogRead
-  if (now - lastMQ2 >= 500) {
-    lastMQ2 = now;
-    long total = 0;
-    for (int i = 0; i < 10; i++) total += analogRead(MQ2_PIN);
-    g_gasRaw = (int)(total / 10);
+  // 2. DHT22: read temperature and humidity every 2.5 s
+  if (now - lastDHT >= 2500) {
+    lastDHT = now;
+    float t = dht.readTemperature();
+    float h = dht.readHumidity();
+    if (!isnan(t) && !isnan(h)) {
+      g_temperature = t;
+      g_humidity    = h;
+    }
   }
-#endif
 }
 
 // ============================================================
@@ -299,8 +296,8 @@ bool assessRisk(String &riskReason) {
   if (g_gasRaw > MQ2_RISK_ADC) {
     riskHigh = true; riskReason += "GAS/SMOKE ";
   }
-  if (g_motion == PIR_RISK_STATE) {
-    riskHigh = true; riskReason += "MOTION ";
+  if (g_distanceCm > 0 && g_distanceCm < DISTANCE_RISK_CM) {
+    riskHigh = true; riskReason += "PROXIMITY_ALERT ";
   }
 
   if (!riskHigh) riskReason = "ALL_CLEAR";
@@ -320,16 +317,30 @@ void printSensors() {
 
   Serial.println("\n---------- SENSOR DATA ----------");
   if (isnan(g_temperature) || isnan(g_humidity)) {
-    Serial.println("DHT22      : ERROR (check wiring / power)");
+    Serial.println("DHT22      : NOT DETECTED (check GPIO5 wiring)");
   } else {
     Serial.printf("Temperature: %.1f C  (risk > %.0f C)\n",   g_temperature, TEMP_HIGH_C);
     Serial.printf("Humidity   : %.1f %%  (risk > %.0f %%)\n", g_humidity,    HUMIDITY_HIGH_PCT);
   }
-  Serial.printf("PIR Motion : %s\n",          g_motion  ? "DETECTED" : "NONE");
+  if (g_distanceCm < 0) {
+    Serial.println("Ultrasonic : NO ECHO / OUT OF RANGE (TRIG:GPIO6, ECHO:GPIO3)");
+  } else {
+    Serial.printf("Ultrasonic : %ld cm  (risk < %d cm)\n", g_distanceCm, DISTANCE_RISK_CM);
+  }
   Serial.printf("MQ-2 ADC   : %d / 4095  (risk > %d)\n", g_gasRaw, MQ2_RISK_ADC);
   Serial.printf("Risk       : %s  [%s]\n", riskHigh ? "HIGH" : "LOW", riskReason.c_str());
   Serial.println("---------------------------------");
 }
+
+// Background FreeRTOS task running sensors on Core 0
+void sensorTask(void *pvParameters) {
+  while (true) {
+    readSensors();
+    printSensors();
+    vTaskDelay(pdMS_TO_TICKS(100));
+  }
+}
+
 
 // ============================================================
 //  VAD — RMS calculation
@@ -380,9 +391,6 @@ bool recordAudioWithVAD() {
 
   // Phase 1 — wait for speech onset
   while (!speechStarted) {
-    readSensors();
-    printSensors();
-
     int got = 0;
     while (got < VAD_WINDOW_SAMPLES) {
       uint16_t v;
@@ -739,10 +747,23 @@ void setup() {
   }
 
   // Sensor pins
-  pinMode(PIR_PIN, INPUT_PULLDOWN);
+  pinMode(TRIG_PIN, OUTPUT);
+  digitalWrite(TRIG_PIN, LOW);
+  pinMode(ECHO_PIN, INPUT);
 
   // DHT
   dht.begin();
+
+  // Start background sensor task on Core 0
+  xTaskCreatePinnedToCore(
+    sensorTask,
+    "SensorTask",
+    4096,
+    NULL,
+    1,
+    NULL,
+    0
+  );
 
   // Wait for serial monitor (up to 3 s)
   unsigned long t0 = millis();
@@ -751,15 +772,16 @@ void setup() {
 
   Serial.println("\n========================================================");
   Serial.println("  Smart Home: ESP32-S3  |  Sensors + Risk Assessment   ");
-  Serial.println("  Sensors : DHT22(GPIO5) | PIR(GPIO6) | MQ-2(GPIO7)    ");
+  Serial.println("  Sensors  : DHT22(GPIO5) | MQ-2(GPIO7)               ");
+  Serial.println("  Distance : HC-SR04 Ultrasonic (TRIG:GPIO6, ECHO:GPIO3)");
   Serial.println("  Actuators: 5 Configured Devices                      ");
   for (int i = 0; i < NUM_DEVICES; i++) {
     Serial.printf("    - %s: \"%s\" on GPIO %d\n", devices[i].id, devices[i].name, devices[i].pin);
   }
 #if ENABLE_MIC
-  Serial.println("  Mic     : MAX4466 (GPIO4 / ADC1_CH3) [ENABLED]       ");
+  Serial.println("  Mic      : MAX4466 (GPIO4 / ADC1_CH3) [ENABLED]      ");
 #else
-  Serial.println("  Mic     : MAX4466 [DISABLED - SENSOR MODE ACTIVE]    ");
+  Serial.println("  Mic      : MAX4466 [DISABLED - SENSOR MODE ACTIVE]   ");
 #endif
   Serial.println("========================================================");
 
@@ -775,17 +797,11 @@ void setup() {
 }
 
 // ============================================================
-//  LOOP
+//  LOOP — Dedicated to Real-time VAD on Core 1
 // ============================================================
 void loop() {
-  // 1. Read all sensors (non-blocking, interval-based)
-  readSensors();
-
-  // 2. Print sensor data + risk assessment (once per second)
-  printSensors();
-
 #if ENABLE_MIC
-  // 3. Wi-Fi status note
+  // 1. Wi-Fi status note
   if (WiFi.status() != WL_CONNECTED) {
     static unsigned long lastWifiNote = 0;
     if (millis() - lastWifiNote > 5000) {
@@ -797,14 +813,13 @@ void loop() {
   Serial.println("--------------------------------------------------------");
   Serial.println("[VAD] Waiting for voice activity...");
 
-  // 4. Run VAD — blocks until speech is captured or timeout
+  // 2. Run VAD — blocks until speech is captured or timeout
   if (!recordAudioWithVAD()) {
-    Serial.println("[VAD] No speech / too short. Retrying.");
-    delay(500);
+    delay(200);
     return;
   }
 
-  // 5. Send to server if online; otherwise local test mode
+  // 3. Send to server if online; otherwise local test mode
   if (WiFi.status() == WL_CONNECTED) {
     sendAudioAndProcessWakeWord();
   } else {
@@ -818,6 +833,6 @@ void loop() {
 
   delay(1500);
 #else
-  delay(50); // Fast sensor loop
+  delay(100);
 #endif
 }
