@@ -10,6 +10,9 @@
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
 #include <DHT.h>
+#include <SPI.h>
+#include <Adafruit_GFX.h>
+#include <Adafruit_ILI9341.h>
 
 #include "esp_adc/adc_continuous.h"
 #include "driver/adc.h"
@@ -22,7 +25,7 @@
 // ============================================================
 const char* WIFI_SSID     = "naveen";
 const char* WIFI_PASSWORD = "123456789";
-const char* SERVER_URL    = "http://10.137.68.51:8000/voice";
+const char* SERVER_URL    = "http://10.77.149.51:8000/voice";
 
 // Set to true when microphone is wired up; false for sensor-only testing
 #define ENABLE_MIC        true
@@ -67,6 +70,21 @@ const int NUM_DEVICES = 5;
 #define MQ2_ADC_CHANNEL ADC_CHANNEL_6   // GPIO7 → ADC1_CH6
 
 // ============================================================
+//  TFT DISPLAY PINS & CONFIGURATION (SPI)
+// ============================================================
+#define TFT_CS    14
+#define TFT_DC    21
+#define TFT_RST   47
+#define TFT_MOSI  11
+#define TFT_SCLK  12
+#define TFT_MISO  13
+#define TFT_LED   48
+
+SPIClass tftSPI(FSPI);
+Adafruit_ILI9341 tft(&tftSPI, TFT_DC, TFT_CS, TFT_RST);
+String g_voiceStatus = "Ready. Say 'Computer'...";
+
+// ============================================================
 //  CALIBRATION / RISK THRESHOLDS
 //  Change these after real-world calibration.
 // ============================================================
@@ -79,7 +97,7 @@ const int NUM_DEVICES = 5;
 //  AUDIO / VAD SETTINGS
 // ============================================================
 const uint32_t SAMPLE_RATE       = 16000;
-const float    MAX_RECORD_SECS   = 3.5f;
+const float    MAX_RECORD_SECS   = 4.0f;
 const int      NUM_SAMPLES       = (int)(SAMPLE_RATE * MAX_RECORD_SECS);
 const int      WAV_HEADER_SIZE   = 44;
 const int      MAX_AUDIO_BYTES   = NUM_SAMPLES * 2;
@@ -87,11 +105,11 @@ const int      WAV_SIZE          = WAV_HEADER_SIZE + MAX_AUDIO_BYTES;
 
 const int      VAD_WINDOW_SAMPLES = 320;    // 20 ms window @ 16 kHz
 const int      PRE_ROLL_SAMPLES   = 3200;   // 200 ms pre-roll buffer
-const uint32_t SILENCE_END_MS     = 650;    // silence → stop recording
+const uint32_t SILENCE_END_MS     = 800;    // silence → stop recording
 const uint32_t MIN_SPEECH_MS      = 250;    // minimum valid utterance
 const float    NOISE_ALPHA        = 0.05f;
-const float    NOISE_MULTIPLIER   = 2.4f;
-const float    NOISE_MARGIN       = 8.0f;
+const float    NOISE_MULTIPLIER   = 1.35f;  // Balanced multiplier for MAX4466 voice detection
+const float    NOISE_MARGIN       = 12.0f;
 const float    MIN_RMS_THRESHOLD  = 18.0f;
 
 // ============================================================
@@ -213,6 +231,10 @@ bool setupADC() {
     Serial.println("[ADC ERROR] adc_continuous_config failed");
     return false;
   }
+  if (adc_continuous_start(adcHandle) != ESP_OK) {
+    Serial.println("[ADC ERROR] adc_continuous_start failed");
+    return false;
+  }
   return true;
 }
 
@@ -248,6 +270,10 @@ bool readAdcSample(uint16_t &sample, uint32_t timeoutMs) {
 // ============================================================
 void readSensors() {
   unsigned long now = millis();
+#if !ENABLE_MIC
+  // Sensor-only mode: read MQ-2 directly while the microphone ADC is disabled.
+  g_gasRaw = analogRead(MQ2_PIN);
+#endif
 
   // 1. Ultrasonic Distance Measurement (every 200 ms)
   static unsigned long lastUltra = 0;
@@ -332,12 +358,191 @@ void printSensors() {
   Serial.println("---------------------------------");
 }
 
+// ============================================================
+//  TFT DISPLAY UI FUNCTIONS (Zero-Flicker Partial Redraw)
+// ============================================================
+void drawStaticUI() {
+  tft.fillScreen(ILI9341_BLACK);
+
+  // Top Title Bar
+  tft.fillRect(0, 0, 320, 30, ILI9341_NAVY);
+  tft.setTextColor(ILI9341_WHITE);
+  tft.setTextSize(2);
+  tft.setCursor(45, 7);
+  tft.print("SMART HOME SYSTEM");
+
+  // Environmental Sensors Card (Left: x=8, y=34, w=150, h=152)
+  tft.drawRoundRect(8, 34, 150, 152, 6, ILI9341_CYAN);
+  tft.fillRect(14, 28, 95, 12, ILI9341_BLACK);
+  tft.setTextColor(ILI9341_CYAN);
+  tft.setTextSize(1);
+  tft.setCursor(18, 30);
+  tft.print("ENVIRONMENT");
+
+  // Left static labels
+  tft.setTextColor(ILI9341_LIGHTGREY);
+  tft.setCursor(14, 46);  tft.print("TEMPERATURE:");
+  tft.setCursor(14, 78);  tft.print("HUMIDITY:");
+  tft.setCursor(14, 110); tft.print("AIR / GAS ADC:");
+  tft.setCursor(14, 142); tft.print("PROXIMITY (<30cm ALERT):");
+
+  // Actuator Devices Card (Right: x=162, y=34, w=150, h=152)
+  tft.drawRoundRect(162, 34, 150, 152, 6, ILI9341_MAGENTA);
+  tft.fillRect(168, 28, 85, 12, ILI9341_BLACK);
+  tft.setTextColor(ILI9341_MAGENTA);
+  tft.setTextSize(1);
+  tft.setCursor(172, 30);
+  tft.print("ACTUATORS");
+
+  // Right static labels
+  tft.setTextColor(ILI9341_WHITE);
+  tft.setCursor(170, 48);  tft.print("1. Bedroom Lt:");
+  tft.setCursor(170, 74);  tft.print("2. Porch Lt  :");
+  tft.setCursor(170, 100); tft.print("3. Kitchen Lt:");
+  tft.setCursor(170, 126); tft.print("4. Bed Fan   :");
+  tft.setCursor(170, 152); tft.print("5. Living Lt :");
+
+  // Bottom Status Bar (x=8, y=190, w=304, h=44)
+  tft.drawRoundRect(8, 190, 304, 44, 6, ILI9341_DARKGREY);
+}
+
+void updateDynamicUI() {
+  static float  lastT = -999.0f;
+  static float  lastH = -999.0f;
+  static int    lastG = -999;
+  static long   lastD = -999;
+  static int    lastStates[5] = {-1, -1, -1, -1, -1};
+  static String lastVoice = "";
+  static String lastRisk = "";
+  static unsigned long lastForce = 0;
+  static bool   firstRun = true;
+
+  unsigned long now = millis();
+  bool force = firstRun || (now - lastForce >= 3000);
+  if (force) {
+    lastForce = now;
+    firstRun = false;
+  }
+
+  // 1. Temperature slot (x=14, y=57, text size 2)
+  if (force || fabs(g_temperature - lastT) >= 0.3f || (isnan(g_temperature) != isnan(lastT))) {
+    lastT = g_temperature;
+    tft.setTextSize(2);
+    tft.setCursor(14, 57);
+    if (isnan(g_temperature)) {
+      tft.setTextColor(ILI9341_ORANGE, ILI9341_BLACK);
+      tft.print("NO DHT  ");
+    } else {
+      tft.setTextColor(g_temperature > TEMP_HIGH_C ? ILI9341_RED : ILI9341_GREEN, ILI9341_BLACK);
+      tft.printf("%4.1f C ", g_temperature);
+    }
+  }
+
+  // 2. Humidity slot (x=14, y=89, text size 2)
+  if (force || fabs(g_humidity - lastH) >= 1.0f || (isnan(g_humidity) != isnan(lastH))) {
+    lastH = g_humidity;
+    tft.setTextSize(2);
+    tft.setCursor(14, 89);
+    if (isnan(g_humidity)) {
+      tft.setTextColor(ILI9341_ORANGE, ILI9341_BLACK);
+      tft.print("NO DHT  ");
+    } else {
+      tft.setTextColor(g_humidity > HUMIDITY_HIGH_PCT ? ILI9341_RED : ILI9341_YELLOW, ILI9341_BLACK);
+      tft.printf("%4.1f %% ", g_humidity);
+    }
+  }
+
+  // 3. Gas ADC slot (x=14, y=121, text size 2)
+  if (force || abs(g_gasRaw - lastG) >= 30 || ((g_gasRaw > MQ2_RISK_ADC) != (lastG > MQ2_RISK_ADC))) {
+    lastG = g_gasRaw;
+    tft.setTextSize(2);
+    tft.setCursor(14, 121);
+    if (g_gasRaw > MQ2_RISK_ADC) {
+      tft.setTextColor(ILI9341_RED, ILI9341_BLACK);
+      tft.printf("%4d RISK", g_gasRaw);
+    } else {
+      tft.setTextColor(ILI9341_GREEN, ILI9341_BLACK);
+      tft.printf("%4d SAFE", g_gasRaw);
+    }
+  }
+
+  // 4. Ultrasonic Proximity slot (x=14, y=153, text size 2)
+  bool proximityTrigger = (g_distanceCm > 0 && g_distanceCm < DISTANCE_RISK_CM);
+  bool lastProximityTrigger = (lastD > 0 && lastD < DISTANCE_RISK_CM);
+  if (force || abs(g_distanceCm - lastD) >= 2 || (proximityTrigger != lastProximityTrigger)) {
+    lastD = g_distanceCm;
+    tft.setTextSize(2);
+    tft.setCursor(14, 153);
+    if (proximityTrigger) {
+      tft.setTextColor(ILI9341_RED, ILI9341_BLACK);
+      tft.printf("%2ldcm ALERT!", g_distanceCm);
+    } else if (g_distanceCm >= DISTANCE_RISK_CM) {
+      tft.setTextColor(ILI9341_GREEN, ILI9341_BLACK);
+      tft.printf("%3ldcm OK   ", g_distanceCm);
+    } else {
+      tft.setTextColor(ILI9341_GREEN, ILI9341_BLACK);
+      tft.print("CLEAR (>3m) ");
+    }
+  }
+
+  // 5. Actuator State slots (x=262, text size 1)
+  const int yPositions[5] = {48, 74, 100, 126, 152};
+  for (int i = 0; i < NUM_DEVICES; i++) {
+    int curState = devices[i].state ? 1 : 0;
+    if (force || curState != lastStates[i]) {
+      lastStates[i] = curState;
+      tft.setTextSize(1);
+      tft.setCursor(262, yPositions[i]);
+      if (devices[i].state) {
+        tft.setTextColor(ILI9341_GREEN, ILI9341_BLACK);
+        tft.print("ON ");
+      } else {
+        tft.setTextColor(ILI9341_RED, ILI9341_BLACK);
+        tft.print("OFF");
+      }
+    }
+  }
+
+  // 6. Bottom Bar Line 1: Voice Assistant Status (y=198)
+  if (force || g_voiceStatus != lastVoice) {
+    lastVoice = g_voiceStatus;
+    tft.setTextSize(1);
+    tft.setTextColor(ILI9341_CYAN, ILI9341_BLACK);
+    tft.setCursor(14, 198);
+    char vBuf[50];
+    snprintf(vBuf, sizeof(vBuf), "VOICE: %-38.38s", g_voiceStatus.c_str());
+    tft.print(vBuf);
+  }
+
+  // 7. Bottom Bar Line 2: System / Proximity Alert Status (y=214)
+  String riskReason;
+  bool isRisk = assessRisk(riskReason);
+  if (force || riskReason != lastRisk) {
+    lastRisk = riskReason;
+    tft.setTextSize(1);
+    tft.setCursor(14, 214);
+    char rBuf[50];
+    if (proximityTrigger) {
+      tft.setTextColor(ILI9341_RED, ILI9341_BLACK);
+      snprintf(rBuf, sizeof(rBuf), "ALERT: OBJECT DETECTED NEARBY (<%dcm)!", DISTANCE_RISK_CM);
+    } else if (isRisk) {
+      tft.setTextColor(ILI9341_RED, ILI9341_BLACK);
+      snprintf(rBuf, sizeof(rBuf), "ALERT: %-38.38s", riskReason.c_str());
+    } else {
+      tft.setTextColor(ILI9341_GREEN, ILI9341_BLACK);
+      snprintf(rBuf, sizeof(rBuf), "STATUS: ALL SYSTEMS CLEAR [NORMAL]        ");
+    }
+    tft.print(rBuf);
+  }
+}
+
 // Background FreeRTOS task running sensors on Core 0
 void sensorTask(void *pvParameters) {
   while (true) {
     readSensors();
     printSensors();
-    vTaskDelay(pdMS_TO_TICKS(100));
+    updateDynamicUI();
+    vTaskDelay(pdMS_TO_TICKS(150));
   }
 }
 
@@ -372,19 +577,7 @@ bool recordAudioWithVAD() {
   int   calibWindows = 30;
   int   aboveCount   = 0;
 
-  static bool adcRunning = false;
-  if (adcRunning) {
-    adc_continuous_stop(adcHandle);
-    adcRunning = false;
-  }
-  adc_continuous_flush_pool(adcHandle);
-
-  if (adc_continuous_start(adcHandle) != ESP_OK) {
-    Serial.println("[VAD ERROR] Could not start ADC.");
-    return false;
-  }
-  adcRunning = true;
-
+  g_voiceStatus = "Listening for 'Computer'...";
   Serial.println("[VAD] Listening... Speak a wake word + command.");
 
   bool speechStarted = false;
@@ -396,7 +589,6 @@ bool recordAudioWithVAD() {
       uint16_t v;
       if (!readAdcSample(v, 1000)) {
         Serial.println("[VAD WARNING] Mic timeout during listen.");
-        adc_continuous_stop(adcHandle); adcRunning = false;
         return false;
       }
       window[got++] = (int16_t)v;
@@ -420,16 +612,26 @@ bool recordAudioWithVAD() {
     if (calibWindows > 0) {
       calibWindows--;
       if (calibWindows == 0)
-        Serial.printf("[VAD READY] Noise RMS: %.1f | Threshold: %.1f\n", noiseRms, threshold);
+        Serial.printf("[VAD READY] Baseline Noise: %.1f | Trigger Threshold: %.1f\n", noiseRms, threshold);
       continue;
     }
 
-    if (rms > threshold) { aboveCount++; }
-    else { aboveCount = 0; noiseRms = (1.0f - NOISE_ALPHA) * noiseRms + NOISE_ALPHA * rms; }
+    // Periodic live microphone feedback every 1.5 seconds
+    static unsigned long lastMicPrint = 0;
+    if (millis() - lastMicPrint > 1500) {
+      lastMicPrint = millis();
+      Serial.printf("[VAD] Listening... Current mic RMS: %.1f (trigger at > %.1f)\n", rms, threshold);
+    }
 
-    if (aboveCount >= 2) {
+    if (rms > threshold) {
       speechStarted = true;
-      Serial.printf("[VAD TRIGGER] Speech detected! RMS: %.1f / Threshold: %.1f\n", rms, threshold);
+      g_voiceStatus = "Hearing speech! Recording...";
+      Serial.printf("[VAD TRIGGER] Speech detected! Window RMS: %.1f (Threshold: %.1f)\n", rms, threshold);
+    } else {
+      // Only adapt noise floor to quiet sound, avoid absorbing speech
+      if (rms < noiseRms * 1.25f) {
+        noiseRms = (1.0f - NOISE_ALPHA) * noiseRms + NOISE_ALPHA * rms;
+      }
     }
   }
 
@@ -453,7 +655,6 @@ bool recordAudioWithVAD() {
       uint16_t v;
       if (!readAdcSample(v, 1000)) {
         Serial.println("[VAD WARNING] Mic timeout during recording.");
-        adc_continuous_stop(adcHandle); adcRunning = false;
         return false;
       }
       window[got++] = (int16_t)v;
@@ -482,9 +683,6 @@ bool recordAudioWithVAD() {
       break;
     }
   }
-
-  adc_continuous_stop(adcHandle);
-  adcRunning = false;
 
   if (count < (int)(SAMPLE_RATE * 0.3f)) {
     Serial.println("[VAD] Snippet too short (<300 ms). Discarding.");
@@ -521,6 +719,7 @@ bool sendAudioAndProcessWakeWord() {
 
   http.setTimeout(120000);
   http.addHeader("Content-Type", "audio/wav");
+  g_voiceStatus = "Sending to AI server...";
   Serial.println("[HTTP] Sending WAV to server...");
 
   uint32_t audioBytes = readWavDataSize();
@@ -550,6 +749,7 @@ bool sendAudioAndProcessWakeWord() {
   Serial.printf("Transcript : \"%s\"\n", transcript);
 
   if (!wakeWordDetected) {
+    g_voiceStatus = "Wake word missed ('Computer')";
     Serial.println(">>> [WAKE WORD REJECTED] <<<");
     if (strlen(message) > 0) Serial.printf("Note: %s\n", message);
     Serial.println("Hint: start with 'Computer', 'Jarvis', or 'Alexa'.");
@@ -617,6 +817,7 @@ bool sendAudioAndProcessWakeWord() {
       if (isMatch) {
         devices[i].state = turnOn;
         digitalWrite(devices[i].pin, turnOn ? HIGH : LOW);
+        g_voiceStatus = String(devices[i].name) + " -> " + (turnOn ? "ON" : "OFF");
         Serial.println("------------------------------------------------");
         Serial.printf(">>> [ACTUATED] %s (\"%s\") on GPIO %d -> %s (%s) <<<\n",
                       devices[i].id, devices[i].name, devices[i].pin,
@@ -701,11 +902,31 @@ void connectToWiFi() {
     }
   }
 
-  String connectTo = matchedSSID.length() > 0 ? matchedSSID : String(WIFI_SSID);
-  if (matchedSSID.length() > 0)
+  String connectTo = "";
+  const char* connectPass = WIFI_PASSWORD;
+  if (matchedSSID.length() > 0) {
+    connectTo = matchedSSID;
+    connectPass = WIFI_PASSWORD;
     Serial.printf("\n[OK] Matched: \"%s\" (Ch:%d, RSSI:%d)\n", connectTo.c_str(), targetCh, targetRSSI);
-  else
-    Serial.printf("\n[!] SSID \"%s\" not seen, attempting direct connect...\n", WIFI_SSID);
+  } else {
+    // Check if Nila-Hostel open network is available as fallback
+    bool foundHostel = false;
+    for (int i = 0; i < numNets; ++i) {
+      if (WiFi.SSID(i).indexOf("Nila-Hostel") >= 0) {
+        foundHostel = true;
+        break;
+      }
+    }
+    if (foundHostel) {
+      connectTo = "Nila-Hostel";
+      connectPass = "";
+      Serial.println("\n[!] Hotspot not found; connecting to detected network: Nila-Hostel");
+    } else {
+      connectTo = String(WIFI_SSID);
+      connectPass = WIFI_PASSWORD;
+      Serial.printf("\n[!] SSID \"%s\" not seen, attempting direct connect...\n", WIFI_SSID);
+    }
+  }
 
   WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
     uint8_t r = info.wifi_sta_disconnected.reason;
@@ -716,7 +937,12 @@ void connectToWiFi() {
   }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 
   Serial.printf("[2/3] Connecting to \"%s\"...\n", connectTo.c_str());
-  WiFi.begin(connectTo.c_str(), WIFI_PASSWORD);
+  g_voiceStatus = "Connecting to Wi-Fi...";
+  if (connectPass && strlen(connectPass) > 0) {
+    WiFi.begin(connectTo.c_str(), connectPass);
+  } else {
+    WiFi.begin(connectTo.c_str());
+  }
 
   for (int i = 0; i < 12 && WiFi.status() != WL_CONNECTED; i++) {
     delay(500); Serial.print(".");
@@ -724,10 +950,12 @@ void connectToWiFi() {
   Serial.println();
 
   if (WiFi.status() == WL_CONNECTED) {
+    g_voiceStatus = "Ready. Say 'Computer'...";
     Serial.println("\n[3/3] >>> Wi-Fi Connected! <<<");
     Serial.printf("  SSID: %s | IP: %s | RSSI: %d dBm\n",
                   WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
   } else {
+    g_voiceStatus = "Offline. Ready: 'Computer'";
     Serial.printf("\n[3/3] Timed out (status %d). Continuing offline.\n", (int)WiFi.status());
     WiFi.disconnect(true);
   }
@@ -739,8 +967,9 @@ void connectToWiFi() {
 // ============================================================
 void setup() {
   Serial.begin(115200);
+  Serial.setTxTimeoutMs(0); // Non-blocking USB CDC output
 
-  // Initialize all 5 Actuator Output pins
+  // Initialize all 5 Actuator Output pins immediately
   for (int i = 0; i < NUM_DEVICES; i++) {
     pinMode(devices[i].pin, OUTPUT);
     digitalWrite(devices[i].pin, LOW);
@@ -754,8 +983,20 @@ void setup() {
   // DHT
   dht.begin();
 
-  // Start background sensor task on Core 0
-  xTaskCreatePinnedToCore(
+  // Initialize TFT Backlight & Display immediately
+  pinMode(TFT_LED, OUTPUT);
+  digitalWrite(TFT_LED, HIGH);
+  tftSPI.begin(TFT_SCLK, TFT_MISO, TFT_MOSI, TFT_CS);
+  tft.begin(40000000);
+  tft.setRotation(3);
+  drawStaticUI();
+
+  // Initial sensor read & display populate so screen is never blank
+  readSensors();
+  updateDynamicUI();
+
+  // Start background sensor & UI task on Core 0 immediately
+  BaseType_t taskCreated = xTaskCreatePinnedToCore(
     sensorTask,
     "SensorTask",
     4096,
@@ -764,11 +1005,15 @@ void setup() {
     NULL,
     0
   );
+  if (taskCreated != pdPASS) {
+    Serial.println("[FATAL] Could not create SensorTask.");
+  } else {
+    Serial.println("[INIT] Sensor task started on Core 0.");
+  }
 
-  // Wait for serial monitor (up to 3 s)
+  // Brief grace period for USB CDC serial monitor to attach
   unsigned long t0 = millis();
-  while (!Serial && millis() - t0 < 3000) delay(10);
-  delay(500);
+  while (!Serial && millis() - t0 < 1000) delay(10);
 
   Serial.println("\n========================================================");
   Serial.println("  Smart Home: ESP32-S3  |  Sensors + Risk Assessment   ");
@@ -788,6 +1033,7 @@ void setup() {
 #if ENABLE_MIC
   if (!setupADC()) {
     Serial.println("[FATAL] ADC setup failed — system halted.");
+    g_voiceStatus = "ADC Init Failed!";
     while (true) delay(1000);
   }
   Serial.println("[INIT] ADC ready.");
