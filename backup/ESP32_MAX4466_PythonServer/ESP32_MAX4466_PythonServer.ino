@@ -9,8 +9,8 @@
 #include <cmath>
 
 // ============== CHANGE THESE ==============
-const char* WIFI_SSID = "naveen ";
-const char* WIFI_PASSWORD = "REPLACE_WITH_YOUR_WIFI_PASSWORD";
+const char* WIFI_SSID = "naveen";
+const char* WIFI_PASSWORD = "123456789";
 const char* SERVER_URL = "http://192.168.1.100:8000/voice";
 // Replace SERVER_URL with your laptop's current IPv4 address.
 // ==========================================

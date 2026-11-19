@@ -1,6 +1,15 @@
+// ===========================================================
+//  Smart Home: ESP32-S3  |  Sensors + VAD + Wake Word
+//  Sensors : DHT22 (GPIO5), PIR (GPIO6), MQ-2 (GPIO7)
+//  Mic     : MAX4466 (GPIO4 / ADC1_CH3)
+//  Actuator: LED/Light (GPIO2)
+// ===========================================================
+
+// ---------- Includes ----------
 #include <WiFi.h>
 #include <HTTPClient.h>
 #include <ArduinoJson.h>
+#include <DHT.h>
 
 #include "esp_adc/adc_continuous.h"
 #include "driver/adc.h"
@@ -8,41 +17,109 @@
 #include <algorithm>
 #include <cmath>
 
-// ============== CONFIGURATION ==============
+// ============================================================
+//  CONFIGURATION — Wi-Fi & Server
+// ============================================================
 const char* WIFI_SSID     = "naveen";
 const char* WIFI_PASSWORD = "123456789";
-// Laptop IPv4 address hosting server.py
 const char* SERVER_URL    = "http://10.137.68.51:8000/voice";
 
-// Hardware Pins (ESP32-S3)
-#define MIC_GPIO          4
-#define MIC_ADC_CHANNEL   ADC_CHANNEL_3  // GPIO4 on ESP32-S3 ADC1
-#define ACTUATOR_PIN      2              // Actuator / Status LED Pin (Light simulation)
+// Set to true when microphone is wired up; false for sensor-only testing
+#define ENABLE_MIC        true
 
-// Audio & Sampling Settings
-const uint32_t SAMPLE_RATE        = 16000;
-const float MAX_RECORD_SECONDS    = 3.5f;
-const int NUM_SAMPLES             = (int)(SAMPLE_RATE * MAX_RECORD_SECONDS);
-const int WAV_HEADER_SIZE         = 44;
-const int MAX_AUDIO_BYTES         = NUM_SAMPLES * 2;
-const int WAV_SIZE                = WAV_HEADER_SIZE + MAX_AUDIO_BYTES;
+// ============================================================
+//  PIN MAPPING  (GPIO numbers, no Arduino-style remapping)
+// ============================================================
+#define MIC_GPIO        4
+#define MIC_ADC_CHANNEL ADC_CHANNEL_3   // GPIO4 → ADC1_CH3
 
-// Voice Activity Detection (VAD) Settings
-const int VAD_WINDOW_SAMPLES      = 320;   // 20 ms window at 16 kHz
-const int PRE_ROLL_SAMPLES        = 3200;  // 200 ms circular pre-roll buffer (preserves wake word attack)
-const uint32_t SILENCE_END_MS     = 650;   // Stop recording after 650 ms of silence
-const uint32_t MIN_SPEECH_MS      = 250;   // Ignore clicks / pops under 250 ms
-const float NOISE_ALPHA           = 0.05f; // Exponential moving average coefficient
-const float NOISE_MULTIPLIER      = 2.4f;
-const float NOISE_MARGIN          = 8.0f;
-const float MIN_RMS_THRESHOLD     = 18.0f;
-// ==========================================
+// ============================================================
+//  ACTUATOR PINS & DEVICE MAPPINGS (5 Devices)
+// ============================================================
+#define DEVICE1_PIN       2   // Device 1: Bedroom Light (also status LED)
+#define DEVICE2_PIN       1   // Device 2: Porch Light
+#define DEVICE3_PIN       8   // Device 3: Kitchen Light
+#define DEVICE4_PIN       9   // Device 4: Bedroom Fan
+#define DEVICE5_PIN       10  // Device 5: Living Room Light
 
-adc_continuous_handle_t adcHandle = nullptr;
-uint8_t wavData[WAV_SIZE];
-static uint8_t lastLoggedReason   = 0;
+struct ActuatorDevice {
+  const char* id;          // "device1", "device2", etc.
+  const char* name;        // "bedroom light", "porch light", etc.
+  uint8_t     pin;         // GPIO number
+  bool        state;       // true = ON, false = OFF
+};
 
-// Wi-Fi disconnect reason helper
+ActuatorDevice devices[5] = {
+  { "device1", "bedroom light",     DEVICE1_PIN, false },
+  { "device2", "porch light",       DEVICE2_PIN, false },
+  { "device3", "kitchen light",     DEVICE3_PIN, false },
+  { "device4", "bedroom fan",       DEVICE4_PIN, false },
+  { "device5", "living room light", DEVICE5_PIN, false }
+};
+const int NUM_DEVICES = 5;
+
+// --- Sensor GPIOs ---
+#define DHT_PIN         5
+#define DHT_TYPE        DHT22
+#define PIR_PIN         6
+#define MQ2_PIN         7
+#define MQ2_ADC_CHANNEL ADC_CHANNEL_6   // GPIO7 → ADC1_CH6
+
+// ============================================================
+//  CALIBRATION / RISK THRESHOLDS
+//  Change these after real-world calibration.
+// ============================================================
+#define TEMP_HIGH_C        35.0f   // °C  → temperature risk
+#define HUMIDITY_HIGH_PCT  80.0f   // %   → humidity risk (condensation / mould)
+#define MQ2_RISK_ADC       2000    // 0–4095 ADC raw → gas/smoke risk
+#define PIR_RISK_STATE     1       // 1 = motion detected
+
+// ============================================================
+//  AUDIO / VAD SETTINGS
+// ============================================================
+const uint32_t SAMPLE_RATE       = 16000;
+const float    MAX_RECORD_SECS   = 3.5f;
+const int      NUM_SAMPLES       = (int)(SAMPLE_RATE * MAX_RECORD_SECS);
+const int      WAV_HEADER_SIZE   = 44;
+const int      MAX_AUDIO_BYTES   = NUM_SAMPLES * 2;
+const int      WAV_SIZE          = WAV_HEADER_SIZE + MAX_AUDIO_BYTES;
+
+const int      VAD_WINDOW_SAMPLES = 320;    // 20 ms window @ 16 kHz
+const int      PRE_ROLL_SAMPLES   = 3200;   // 200 ms pre-roll buffer
+const uint32_t SILENCE_END_MS     = 650;    // silence → stop recording
+const uint32_t MIN_SPEECH_MS      = 250;    // minimum valid utterance
+const float    NOISE_ALPHA        = 0.05f;
+const float    NOISE_MULTIPLIER   = 2.4f;
+const float    NOISE_MARGIN       = 8.0f;
+const float    MIN_RMS_THRESHOLD  = 18.0f;
+
+// ============================================================
+//  GLOBALS
+// ============================================================
+
+// --- ADC ---
+adc_continuous_handle_t adcHandle   = nullptr;
+uint8_t                 wavData[WAV_SIZE];
+static uint8_t          lastLoggedReason = 0;
+
+// --- DHT sensor object (defined AFTER the macros above) ---
+DHT dht(DHT_PIN, DHT_TYPE);
+
+// --- Sensor state ---
+float         g_temperature = NAN;
+float         g_humidity    = NAN;
+int           g_motion      = 0;
+int           g_gasRaw      = 0;
+
+// --- Sensor timing ---
+unsigned long lastDHT   = 0;
+unsigned long lastPIR   = 0;
+unsigned long lastMQ2   = 0;
+unsigned long lastPrint = 0;
+
+// ============================================================
+//  HELPER: Wi-Fi disconnect reason string
+// ============================================================
 const char* getWiFiDisconnectReason(uint8_t reason) {
   switch (reason) {
     case 1:   return "UNSPECIFIED";
@@ -54,10 +131,10 @@ const char* getWiFiDisconnectReason(uint8_t reason) {
     case 7:   return "NOT_ASSOCED";
     case 8:   return "ASSOC_LEAVE";
     case 9:   return "ASSOC_NOT_AUTHED";
-    case 15:  return "4WAY_HANDSHAKE_TIMEOUT (Check Wi-Fi password)";
+    case 15:  return "4WAY_HANDSHAKE_TIMEOUT (check password)";
     case 36:  return "SIGNAL_TOO_WEAK";
     case 200: return "BEACON_TIMEOUT";
-    case 201: return "NO_AP_FOUND (SSID not found or 5GHz only)";
+    case 201: return "NO_AP_FOUND (SSID not found or 5 GHz only)";
     case 202: return "AUTH_FAIL";
     case 203: return "ASSOC_FAIL";
     case 204: return "HANDSHAKE_TIMEOUT";
@@ -66,6 +143,9 @@ const char* getWiFiDisconnectReason(uint8_t reason) {
   }
 }
 
+// ============================================================
+//  WAV HELPERS
+// ============================================================
 void write16(uint8_t* p, uint16_t v) {
   p[0] = v & 0xFF;
   p[1] = (v >> 8) & 0xFF;
@@ -79,123 +159,207 @@ void write32(uint8_t* p, uint32_t v) {
 }
 
 void writeWavHeader(uint8_t* h, uint32_t audioBytes) {
-  uint32_t totalWavBytes = WAV_HEADER_SIZE + audioBytes;
-
-  memcpy(h, "RIFF", 4);
-  write32(h + 4, totalWavBytes - 8);
-  memcpy(h + 8, "WAVE", 4);
-  memcpy(h + 12, "fmt ", 4);
-  write32(h + 16, 16);
-  write16(h + 20, 1);                  // PCM format
-  write16(h + 22, 1);                  // Mono
-  write32(h + 24, SAMPLE_RATE);        // Sample rate: 16000 Hz
-  write32(h + 28, SAMPLE_RATE * 2);    // Byte rate (16000 * 2)
-  write16(h + 32, 2);                  // Block align
-  write16(h + 34, 16);                 // 16-bit
-  memcpy(h + 36, "data", 4);
-  write32(h + 40, audioBytes);
+  uint32_t total = WAV_HEADER_SIZE + audioBytes;
+  memcpy(h,      "RIFF", 4); write32(h + 4,  total - 8);
+  memcpy(h + 8,  "WAVE", 4);
+  memcpy(h + 12, "fmt ", 4); write32(h + 16, 16);
+  write16(h + 20, 1);                 // PCM
+  write16(h + 22, 1);                 // mono
+  write32(h + 24, SAMPLE_RATE);
+  write32(h + 28, SAMPLE_RATE * 2);  // byte rate
+  write16(h + 32, 2);                 // block align
+  write16(h + 34, 16);                // 16-bit
+  memcpy(h + 36, "data", 4); write32(h + 40, audioBytes);
 }
 
-// Continuous ADC Setup for MAX4466 Microphone
+uint32_t readWavDataSize() {
+  return (uint32_t)wavData[40]
+       | ((uint32_t)wavData[41] << 8)
+       | ((uint32_t)wavData[42] << 16)
+       | ((uint32_t)wavData[43] << 24);
+}
+
+// ============================================================
+//  ADC CONTINUOUS  (mic on GPIO4 / ADC1_CH3)
+// ============================================================
 bool setupADC() {
-  adc_continuous_handle_cfg_t handleConfig = {};
-  handleConfig.max_store_buf_size = 8192;
-  handleConfig.conv_frame_size = 256;
+  adc_continuous_handle_cfg_t hcfg = {};
+  hcfg.max_store_buf_size = 16384;
+  hcfg.conv_frame_size    = 256;
 
-  esp_err_t err = adc_continuous_new_handle(&handleConfig, &adcHandle);
-  if (err != ESP_OK) {
-    Serial.printf("[ADC ERROR] adc_continuous_new_handle failed: %d\n", err);
+  if (adc_continuous_new_handle(&hcfg, &adcHandle) != ESP_OK) {
+    Serial.println("[ADC ERROR] adc_continuous_new_handle failed");
     return false;
   }
 
-  adc_digi_pattern_config_t pattern = {};
-  pattern.atten = ADC_ATTEN_DB_12;
-  pattern.channel = MIC_ADC_CHANNEL;
-  pattern.unit = ADC_UNIT_1;
-  pattern.bit_width = ADC_BITWIDTH_12;
+  adc_digi_pattern_config_t pat[2] = {};
+  pat[0].atten     = ADC_ATTEN_DB_12;
+  pat[0].channel   = MIC_ADC_CHANNEL;
+  pat[0].unit      = ADC_UNIT_1;
+  pat[0].bit_width = ADC_BITWIDTH_12;
 
-  adc_continuous_config_t config = {};
-  config.sample_freq_hz = SAMPLE_RATE;
-  config.conv_mode = ADC_CONV_SINGLE_UNIT_1;
-  config.format = ADC_DIGI_OUTPUT_FORMAT_TYPE2;
-  config.pattern_num = 1;
-  config.adc_pattern = &pattern;
+  pat[1].atten     = ADC_ATTEN_DB_12;
+  pat[1].channel   = MQ2_ADC_CHANNEL;
+  pat[1].unit      = ADC_UNIT_1;
+  pat[1].bit_width = ADC_BITWIDTH_12;
 
-  err = adc_continuous_config(adcHandle, &config);
-  if (err != ESP_OK) {
-    Serial.printf("[ADC ERROR] adc_continuous_config failed: %d\n", err);
+  adc_continuous_config_t cfg = {};
+  cfg.sample_freq_hz = SAMPLE_RATE * 2;
+  cfg.conv_mode      = ADC_CONV_SINGLE_UNIT_1;
+  cfg.format         = ADC_DIGI_OUTPUT_FORMAT_TYPE2;
+  cfg.pattern_num    = 2;
+  cfg.adc_pattern    = pat;
+
+  if (adc_continuous_config(adcHandle, &cfg) != ESP_OK) {
+    Serial.println("[ADC ERROR] adc_continuous_config failed");
     return false;
   }
-
   return true;
 }
 
-// Read next single ADC sample from continuous stream
 bool readAdcSample(uint16_t &sample, uint32_t timeoutMs) {
-  static uint8_t adcBuffer[1024];
-  static uint32_t bufferBytes = 0;
-  static uint32_t bufferPosition = 0;
+  static uint8_t  adcBuf[1024];
+  static uint32_t bufBytes = 0;
+  static uint32_t bufPos   = 0;
 
   while (true) {
-    if (bufferPosition + sizeof(adc_digi_output_data_t) <= bufferBytes) {
-      adc_digi_output_data_t *item =
-        (adc_digi_output_data_t *)(adcBuffer + bufferPosition);
-      bufferPosition += sizeof(adc_digi_output_data_t);
-
+    if (bufPos + sizeof(adc_digi_output_data_t) <= bufBytes) {
+      adc_digi_output_data_t *item = (adc_digi_output_data_t *)(adcBuf + bufPos);
+      bufPos += sizeof(adc_digi_output_data_t);
       if (item->type2.channel == MIC_ADC_CHANNEL) {
         sample = item->type2.data;
         return true;
+      } else if (item->type2.channel == MQ2_ADC_CHANNEL) {
+        g_gasRaw = item->type2.data;
       }
       continue;
     }
-
-    bufferPosition = 0;
-    bufferBytes = 0;
-
-    esp_err_t err = adc_continuous_read(
-      adcHandle,
-      adcBuffer,
-      sizeof(adcBuffer),
-      &bufferBytes,
-      timeoutMs
-    );
-
+    bufPos = bufBytes = 0;
+    esp_err_t err = adc_continuous_read(adcHandle, adcBuf, sizeof(adcBuf), &bufBytes, timeoutMs);
     if (err == ESP_ERR_TIMEOUT) return false;
     if (err != ESP_OK) {
-      Serial.printf("[ADC ERROR] continuous read error: %d\n", err);
+      Serial.printf("[ADC ERROR] read error: %d\n", err);
       return false;
     }
   }
 }
 
-// Calculate AC energy (RMS) after subtracting the DC component
-float calculateWindowRms(const int16_t *samples, int count, float &meanOut) {
-  int64_t sum = 0;
-  for (int i = 0; i < count; i++) {
-    sum += samples[i];
-  }
-  meanOut = (float)sum / count;
+// ============================================================
+//  SENSOR READING  (called every loop iteration, non-blocking)
+// ============================================================
+void readSensors() {
+  unsigned long now = millis();
 
-  double squaredSum = 0.0;
-  for (int i = 0; i < count; i++) {
-    double centered = samples[i] - meanOut;
-    squaredSum += centered * centered;
+  // DHT22: read every 2 s (sensor minimum)
+  if (now - lastDHT >= 2000) {
+    lastDHT       = now;
+    g_temperature = dht.readTemperature();
+    g_humidity    = dht.readHumidity();
   }
-  return sqrt(squaredSum / count);
+
+  // PIR: sample every 100 ms, require two consecutive HIGH reads to suppress glitches
+  if (now - lastPIR >= 100) {
+    lastPIR = now;
+    static int pirCount = 0;
+    int raw = digitalRead(PIR_PIN);
+    if (raw == HIGH) {
+      pirCount++;
+      if (pirCount >= 2) g_motion = 1;  // confirmed motion
+    } else {
+      pirCount = 0;
+      g_motion = 0;
+    }
+  }
+
+#if !ENABLE_MIC
+  // MQ-2: if continuous ADC is disabled, read via analogRead
+  if (now - lastMQ2 >= 500) {
+    lastMQ2 = now;
+    long total = 0;
+    for (int i = 0; i < 10; i++) total += analogRead(MQ2_PIN);
+    g_gasRaw = (int)(total / 10);
+  }
+#endif
 }
 
-// Voice Activity Detection (VAD) & Audio Recording
+// ============================================================
+//  RISK ASSESSMENT  (simple threshold logic)
+//  Returns: riskHigh (true/false), fills riskReason string
+// ============================================================
+bool assessRisk(String &riskReason) {
+  bool riskHigh = false;
+  riskReason = "";
+
+  if (!isnan(g_temperature) && g_temperature > TEMP_HIGH_C) {
+    riskHigh = true; riskReason += "HIGH_TEMP ";
+  }
+  if (!isnan(g_humidity) && g_humidity > HUMIDITY_HIGH_PCT) {
+    riskHigh = true; riskReason += "HIGH_HUMIDITY ";
+  }
+  if (g_gasRaw > MQ2_RISK_ADC) {
+    riskHigh = true; riskReason += "GAS/SMOKE ";
+  }
+  if (g_motion == PIR_RISK_STATE) {
+    riskHigh = true; riskReason += "MOTION ";
+  }
+
+  if (!riskHigh) riskReason = "ALL_CLEAR";
+  return riskHigh;
+}
+
+// ============================================================
+//  SENSOR PRINT  (once per second)
+// ============================================================
+void printSensors() {
+  unsigned long now = millis();
+  if (now - lastPrint < 1000) return;
+  lastPrint = now;
+
+  String riskReason;
+  bool riskHigh = assessRisk(riskReason);
+
+  Serial.println("\n---------- SENSOR DATA ----------");
+  if (isnan(g_temperature) || isnan(g_humidity)) {
+    Serial.println("DHT22      : ERROR (check wiring / power)");
+  } else {
+    Serial.printf("Temperature: %.1f C  (risk > %.0f C)\n",   g_temperature, TEMP_HIGH_C);
+    Serial.printf("Humidity   : %.1f %%  (risk > %.0f %%)\n", g_humidity,    HUMIDITY_HIGH_PCT);
+  }
+  Serial.printf("PIR Motion : %s\n",          g_motion  ? "DETECTED" : "NONE");
+  Serial.printf("MQ-2 ADC   : %d / 4095  (risk > %d)\n", g_gasRaw, MQ2_RISK_ADC);
+  Serial.printf("Risk       : %s  [%s]\n", riskHigh ? "HIGH" : "LOW", riskReason.c_str());
+  Serial.println("---------------------------------");
+}
+
+// ============================================================
+//  VAD — RMS calculation
+// ============================================================
+float calculateWindowRms(const int16_t *samples, int count, float &meanOut) {
+  int64_t sum = 0;
+  for (int i = 0; i < count; i++) sum += samples[i];
+  meanOut = (float)sum / count;
+
+  double sq = 0.0;
+  for (int i = 0; i < count; i++) {
+    double c = samples[i] - meanOut;
+    sq += c * c;
+  }
+  return (float)sqrt(sq / count);
+}
+
+// ============================================================
+//  VAD — record utterance
+// ============================================================
 bool recordAudioWithVAD() {
   int16_t *wavSamples = (int16_t *)(wavData + WAV_HEADER_SIZE);
   static int16_t preRoll[PRE_ROLL_SAMPLES];
-  int preRollWrite = 0;
-  int preRollCount = 0;
+  int preRollWrite = 0, preRollCount = 0;
   static int16_t window[VAD_WINDOW_SAMPLES];
 
   float noiseRms = 0.0f;
-  bool noiseInitialized = false;
-  int calibrationWindows = 30; // 600 ms initial ambient noise measurement
-  int aboveThresholdWindows = 0;
+  bool  noiseInit = false;
+  int   calibWindows = 30;
+  int   aboveCount   = 0;
 
   static bool adcRunning = false;
   if (adcRunning) {
@@ -210,124 +374,102 @@ bool recordAudioWithVAD() {
   }
   adcRunning = true;
 
-  Serial.println("[VAD] Listening... Speak Wake Word (e.g., 'Computer', 'Jarvis') + Command");
+  Serial.println("[VAD] Listening... Speak a wake word + command.");
 
   bool speechStarted = false;
 
-  // Phase 1: VAD Speech Trigger Detection
+  // Phase 1 — wait for speech onset
   while (!speechStarted) {
+    readSensors();
+    printSensors();
+
     int got = 0;
     while (got < VAD_WINDOW_SAMPLES) {
-      uint16_t value;
-      if (!readAdcSample(value, 1000)) {
-        Serial.println("[VAD WARNING] Microphone read timeout.");
-        adc_continuous_stop(adcHandle);
-        adcRunning = false;
+      uint16_t v;
+      if (!readAdcSample(v, 1000)) {
+        Serial.println("[VAD WARNING] Mic timeout during listen.");
+        adc_continuous_stop(adcHandle); adcRunning = false;
         return false;
       }
-      window[got++] = (int16_t)value;
+      window[got++] = (int16_t)v;
     }
 
     float dcMean = 0.0f;
-    float rms = calculateWindowRms(window, VAD_WINDOW_SAMPLES, dcMean);
+    float rms    = calculateWindowRms(window, VAD_WINDOW_SAMPLES, dcMean);
 
-    if (!noiseInitialized) {
-      noiseRms = rms;
-      noiseInitialized = true;
-    } else if (calibrationWindows > 0) {
-      noiseRms = 0.8f * noiseRms + 0.2f * rms;
-    }
+    if (!noiseInit) { noiseRms = rms; noiseInit = true; }
+    else if (calibWindows > 0) noiseRms = 0.8f * noiseRms + 0.2f * rms;
 
     float threshold = max(MIN_RMS_THRESHOLD, noiseRms * NOISE_MULTIPLIER + NOISE_MARGIN);
 
-    // Save window into circular pre-roll buffer (preserves first syllables)
+    // Store into circular pre-roll
     for (int i = 0; i < VAD_WINDOW_SAMPLES; i++) {
       preRoll[preRollWrite] = window[i];
       preRollWrite = (preRollWrite + 1) % PRE_ROLL_SAMPLES;
-      if (preRollCount < PRE_ROLL_SAMPLES) {
-        preRollCount++;
-      }
+      if (preRollCount < PRE_ROLL_SAMPLES) preRollCount++;
     }
 
-    if (calibrationWindows > 0) {
-      calibrationWindows--;
-      if (calibrationWindows == 0) {
-        Serial.printf("[VAD READY] Baseline Noise RMS: %.1f | Threshold: %.1f\n", noiseRms, threshold);
-      }
+    if (calibWindows > 0) {
+      calibWindows--;
+      if (calibWindows == 0)
+        Serial.printf("[VAD READY] Noise RMS: %.1f | Threshold: %.1f\n", noiseRms, threshold);
       continue;
     }
 
-    // Speech onset detection
-    if (rms > threshold) {
-      aboveThresholdWindows++;
-    } else {
-      aboveThresholdWindows = 0;
-      // Adapt baseline noise floor only when silence/idle
-      noiseRms = (1.0f - NOISE_ALPHA) * noiseRms + NOISE_ALPHA * rms;
-    }
+    if (rms > threshold) { aboveCount++; }
+    else { aboveCount = 0; noiseRms = (1.0f - NOISE_ALPHA) * noiseRms + NOISE_ALPHA * rms; }
 
-    // Require 2 consecutive windows above threshold
-    if (aboveThresholdWindows >= 2) {
+    if (aboveCount >= 2) {
       speechStarted = true;
-      Serial.printf("[VAD TRIGGER] Speech onset detected! (RMS: %.1f, Threshold: %.1f)\n", rms, threshold);
+      Serial.printf("[VAD TRIGGER] Speech detected! RMS: %.1f / Threshold: %.1f\n", rms, threshold);
     }
   }
 
-  // Phase 2: Copy pre-roll buffer into WAV chronological order
-  int count = 0;
+  // Phase 2 — copy pre-roll into WAV buffer
+  int count  = 0;
   int oldest = (preRollCount == PRE_ROLL_SAMPLES) ? preRollWrite : 0;
-  for (int i = 0; i < preRollCount && count < NUM_SAMPLES; i++) {
+  for (int i = 0; i < preRollCount && count < NUM_SAMPLES; i++)
     wavSamples[count++] = preRoll[(oldest + i) % PRE_ROLL_SAMPLES];
-  }
 
   uint32_t speechStartMs = millis();
   uint32_t silenceStartMs = 0;
-  bool silenceTiming = false;
-  int lowEnergyWindows = 0;
+  bool     silenceTiming  = false;
+  int      lowWindows     = 0;
 
   Serial.println("[VAD RECORDING] Recording utterance...");
 
-  // Phase 3: Active Recording until silence or maximum length
+  // Phase 3 — record until silence or max length
   while (count < NUM_SAMPLES) {
     int got = 0;
     while (got < VAD_WINDOW_SAMPLES && count + got < NUM_SAMPLES) {
-      uint16_t value;
-      if (!readAdcSample(value, 1000)) {
-        Serial.println("[VAD WARNING] Microphone timeout during recording.");
-        adc_continuous_stop(adcHandle);
+      uint16_t v;
+      if (!readAdcSample(v, 1000)) {
+        Serial.println("[VAD WARNING] Mic timeout during recording.");
+        adc_continuous_stop(adcHandle); adcRunning = false;
         return false;
       }
-      window[got++] = (int16_t)value;
+      window[got++] = (int16_t)v;
     }
-
     if (got == 0) break;
 
     float dcMean = 0.0f;
-    float rms = calculateWindowRms(window, got, dcMean);
+    float rms    = calculateWindowRms(window, got, dcMean);
     float threshold = max(MIN_RMS_THRESHOLD, noiseRms * NOISE_MULTIPLIER + NOISE_MARGIN);
 
-    for (int i = 0; i < got && count < NUM_SAMPLES; i++) {
+    for (int i = 0; i < got && count < NUM_SAMPLES; i++)
       wavSamples[count++] = window[i];
-    }
 
-    // Sustained silence detection
     if (rms < threshold) {
-      lowEnergyWindows++;
-      if (!silenceTiming) {
-        silenceStartMs = millis();
-        silenceTiming = true;
-      }
+      lowWindows++;
+      if (!silenceTiming) { silenceStartMs = millis(); silenceTiming = true; }
     } else {
-      lowEnergyWindows = 0;
-      silenceTiming = false;
+      lowWindows = 0; silenceTiming = false;
     }
 
-    uint32_t elapsedSpeechMs = millis() - speechStartMs;
-
-    if (silenceTiming && lowEnergyWindows >= 2 &&
-        elapsedSpeechMs >= MIN_SPEECH_MS &&
+    if (silenceTiming && lowWindows >= 2 &&
+        millis() - speechStartMs  >= MIN_SPEECH_MS &&
         millis() - silenceStartMs >= SILENCE_END_MS) {
-      Serial.printf("[VAD SILENCE] Silence detected (%u ms). Finalizing recording.\n",
+      Serial.printf("[VAD SILENCE] Silence %u ms. Finalizing.\n",
                     (unsigned)(millis() - silenceStartMs));
       break;
     }
@@ -337,17 +479,14 @@ bool recordAudioWithVAD() {
   adcRunning = false;
 
   if (count < (int)(SAMPLE_RATE * 0.3f)) {
-    Serial.println("[VAD] Captured snippet too short (< 300 ms). Discarding.");
+    Serial.println("[VAD] Snippet too short (<300 ms). Discarding.");
     return false;
   }
 
-  // Phase 4: DC Offset Removal & 16-bit PCM Scaling
+  // Phase 4 — DC removal + scale
   int64_t sum = 0;
-  for (int i = 0; i < count; i++) {
-    sum += wavSamples[i];
-  }
+  for (int i = 0; i < count; i++) sum += wavSamples[i];
   int mean = (int)(sum / count);
-
   for (int i = 0; i < count; i++) {
     int32_t pcm = ((int32_t)wavSamples[i] - mean) * 8;
     pcm = max((int32_t)-32768, min((int32_t)32767, pcm));
@@ -356,142 +495,172 @@ bool recordAudioWithVAD() {
 
   uint32_t audioBytes = (uint32_t)count * 2;
   writeWavHeader(wavData, audioBytes);
-
-  Serial.printf("[VAD COMPLETE] Captured %d samples (%.2f s). Total WAV: %u bytes\n",
-                count, (float)count / SAMPLE_RATE, (unsigned)(WAV_HEADER_SIZE + audioBytes));
+  Serial.printf("[VAD COMPLETE] %d samples (%.2f s), %u bytes WAV\n",
+                count, (float)count / SAMPLE_RATE,
+                (unsigned)(WAV_HEADER_SIZE + audioBytes));
   return true;
 }
 
-uint32_t readWavDataSize() {
-  return (uint32_t)wavData[40] |
-         ((uint32_t)wavData[41] << 8) |
-         ((uint32_t)wavData[42] << 16) |
-         ((uint32_t)wavData[43] << 24);
-}
-
-// Send WAV to Server, Validate Wake Word, and Actuate
+// ============================================================
+//  HTTP — send WAV, parse response, actuate
+// ============================================================
 bool sendAudioAndProcessWakeWord() {
   HTTPClient http;
-
   if (!http.begin(SERVER_URL)) {
-    Serial.println("[HTTP ERROR] Unable to connect to server URL.");
+    Serial.println("[HTTP ERROR] Cannot connect to server URL.");
     return false;
   }
 
   http.setTimeout(120000);
   http.addHeader("Content-Type", "audio/wav");
-
-  Serial.println("[HTTP] Sending WAV audio to Smart Home Server...");
+  Serial.println("[HTTP] Sending WAV to server...");
 
   uint32_t audioBytes = readWavDataSize();
-  int httpCode = http.POST(wavData, WAV_HEADER_SIZE + audioBytes);
-  String response = http.getString();
+  int      httpCode   = http.POST(wavData, WAV_HEADER_SIZE + audioBytes);
+  String   response   = http.getString();
 
-  Serial.printf("[HTTP] Server Response Code: %d\n", httpCode);
+  Serial.printf("[HTTP] Response code: %d\n", httpCode);
 
   if (httpCode < 200 || httpCode >= 300) {
-    Serial.println("[HTTP ERROR] Server returned error:");
-    Serial.println(response);
-    http.end();
-    return false;
+    Serial.println("[HTTP ERROR] " + response);
+    http.end(); return false;
   }
 
   JsonDocument doc;
-  DeserializationError error = deserializeJson(doc, response);
-
-  if (error) {
-    Serial.print("[JSON ERROR] Failed to parse response: ");
-    Serial.println(error.c_str());
-    Serial.println(response);
-    http.end();
-    return false;
+  if (deserializeJson(doc, response)) {
+    Serial.println("[JSON ERROR] Parse failed: " + response);
+    http.end(); return false;
   }
 
-  bool success          = doc["success"] | false;
-  bool wakeWordDetected = doc["wake_word_detected"] | false;
-  const char* wakeWord  = doc["wake_word"] | "";
-  const char* transcript = doc["transcript"] | "";
-  const char* command   = doc["command"] | "";
-  const char* message   = doc["message"] | "";
+  bool        wakeWordDetected = doc["wake_word_detected"] | false;
+  const char* wakeWord         = doc["wake_word"]  | "";
+  const char* transcript       = doc["transcript"] | "";
+  const char* command          = doc["command"]    | "";
+  const char* message          = doc["message"]    | "";
 
-  Serial.println("\n================ SERVER PROCESSING RESULT ================");
-  Serial.printf("Heard Speech : \"%s\"\n", transcript);
+  Serial.println("\n================ SERVER RESULT ================");
+  Serial.printf("Transcript : \"%s\"\n", transcript);
 
-  // Wake Word Verification Check
   if (!wakeWordDetected) {
     Serial.println(">>> [WAKE WORD REJECTED] <<<");
-    Serial.println("Status: Wake word NOT found. Audio command ignored.");
-    if (strlen(message) > 0) {
-      Serial.printf("Server Note: %s\n", message);
-    }
-    Serial.println("Hint: Speak a wake word like 'Computer', 'Jarvis', or 'Alexa' first!");
-    Serial.println("==========================================================\n");
-    http.end();
-    return false;
+    if (strlen(message) > 0) Serial.printf("Note: %s\n", message);
+    Serial.println("Hint: start with 'Computer', 'Jarvis', or 'Alexa'.");
+    Serial.println("================================================\n");
+    http.end(); return false;
   }
 
-  // Wake Word Detected!
-  Serial.printf(">>> [WAKE WORD DETECTED] : \"%s\" <<<\n", wakeWord);
-  Serial.printf("Extracted Command        : \"%s\"\n", command);
+  Serial.printf(">>> [WAKE WORD] \"%s\" <<<\n", wakeWord);
+  Serial.printf("Command    : \"%s\"\n", command);
 
-  JsonObject result = doc["result"].as<JsonObject>();
-  const char* type = result["type"] | "unknown";
+  JsonObject  result = doc["result"].as<JsonObject>();
+  const char* type   = result["type"] | "unknown";
 
   if (strcmp(type, "wake_ack") == 0) {
-    Serial.println("[WAKE WORD ACK] Device is awake and ready for commands!");
-    // Quick double blink for wake confirmation
-    digitalWrite(ACTUATOR_PIN, HIGH); delay(100);
-    digitalWrite(ACTUATOR_PIN, LOW);  delay(100);
-    digitalWrite(ACTUATOR_PIN, HIGH); delay(100);
-    digitalWrite(ACTUATOR_PIN, LOW);
+    Serial.println("[ACK] Device awake!");
+    // Blink Device 1 (GPIO 2 / status LED)
+    digitalWrite(devices[0].pin, HIGH); delay(100);
+    digitalWrite(devices[0].pin, LOW);  delay(100);
+    digitalWrite(devices[0].pin, HIGH); delay(100);
+    digitalWrite(devices[0].pin, LOW);
   }
   else if (strcmp(type, "actuation") == 0) {
-    const char* device = result["device"] | "";
-    const char* action = result["action"] | "";
-    const char* room   = result["room"] | "unspecified";
+    const char* target  = result["target_device"] | "";
+    const char* devName = result["device_name"]   | "";
+    const char* devType = result["device"]        | "";
+    const char* room    = result["room"]          | "";
+    const char* action  = result["action"]        | "on";
+    bool turnOn = (strcmp(action, "on") == 0);
 
-    Serial.printf("[ACTUATION] Device: %s | Action: %s | Room: %s\n", device, action, room);
+    Serial.printf("[ACTUATION REQUEST] Target: %s | Name: %s | Type: %s | Room: %s | Action: %s\n",
+                  target, devName, devType, room, action);
 
-    if (strcmp(device, "light") == 0) {
-      if (strcmp(action, "on") == 0) {
-        digitalWrite(ACTUATOR_PIN, HIGH);
-        Serial.printf(">>> [HARDWARE] Light GPIO %d -> ON (HIGH) <<<\n", ACTUATOR_PIN);
-      } else {
-        digitalWrite(ACTUATOR_PIN, LOW);
-        Serial.printf(">>> [HARDWARE] Light GPIO %d -> OFF (LOW) <<<\n", ACTUATOR_PIN);
+    bool matched = false;
+    for (int i = 0; i < NUM_DEVICES; i++) {
+      bool isMatch = false;
+
+      // 1. Match by Target Device ID (e.g., "device1", "device 1")
+      if (strlen(target) > 0) {
+        if (strcasecmp(target, devices[i].id) == 0) isMatch = true;
+        char devNumChar = devices[i].id[strlen(devices[i].id) - 1];
+        if (target[strlen(target) - 1] == devNumChar) isMatch = true;
       }
-    } else if (strcmp(device, "fan") == 0) {
-      Serial.printf(">>> [HARDWARE] Fan actuated to %s <<<\n", action);
+
+      // 2. Match by exact or partial Name (e.g., "bedroom light", "porch light")
+      if (!isMatch && strlen(devName) > 0) {
+        if (strcasecmp(devName, devices[i].name) == 0 ||
+            strstr(devices[i].name, devName) != NULL) isMatch = true;
+      }
+
+      // 3. Match by room + device type
+      if (!isMatch && strlen(room) > 0 && strlen(devType) > 0) {
+        if (strstr(devices[i].name, room) != NULL &&
+            strstr(devices[i].name, devType) != NULL) isMatch = true;
+      }
+
+      // 4. Match against raw transcript / command string
+      if (!isMatch && strlen(command) > 0) {
+        String cmdStr = String(command);
+        cmdStr.toLowerCase();
+        if (cmdStr.indexOf(devices[i].name) >= 0 || cmdStr.indexOf(devices[i].id) >= 0) {
+          isMatch = true;
+        }
+      }
+
+      if (isMatch) {
+        devices[i].state = turnOn;
+        digitalWrite(devices[i].pin, turnOn ? HIGH : LOW);
+        Serial.println("------------------------------------------------");
+        Serial.printf(">>> [ACTUATED] %s (\"%s\") on GPIO %d -> %s (%s) <<<\n",
+                      devices[i].id, devices[i].name, devices[i].pin,
+                      turnOn ? "ON" : "OFF", turnOn ? "HIGH" : "LOW");
+        Serial.println("------------------------------------------------");
+        matched = true;
+        break;
+      }
+    }
+
+    if (!matched) {
+      // Intelligent fallback for generic commands like "turn on the light" or "turn on the fan"
+      if (strcmp(devType, "fan") == 0) {
+        devices[3].state = turnOn;
+        digitalWrite(devices[3].pin, turnOn ? HIGH : LOW);
+        Serial.printf(">>> [FALLBACK] %s (\"%s\") on GPIO %d -> %s <<<\n",
+                      devices[3].id, devices[3].name, devices[3].pin, turnOn ? "ON" : "OFF");
+      } else {
+        devices[0].state = turnOn;
+        digitalWrite(devices[0].pin, turnOn ? HIGH : LOW);
+        Serial.printf(">>> [FALLBACK] %s (\"%s\") on GPIO %d -> %s <<<\n",
+                      devices[0].id, devices[0].name, devices[0].pin, turnOn ? "ON" : "OFF");
+      }
     }
   }
   else if (strcmp(type, "sensor_query") == 0) {
-    const char* parameter = result["parameter"] | "";
-    float value = result["value"] | 0.0f;
-    const char* unit = result["unit"] | "";
-    Serial.printf("[SENSOR RESULT] %s: %.1f %s\n", parameter, value, unit);
+    const char* param = result["parameter"] | "";
+    float       val   = result["value"]     | 0.0f;
+    const char* unit  = result["unit"]      | "";
+    Serial.printf("[SENSOR REPLY] %s: %.1f %s\n", param, val, unit);
   }
   else if (strcmp(type, "general_query") == 0) {
-    const char* answer = result["answer"] | "No AI answer received.";
+    Serial.println("\n=== AI RESPONSE ===");
+    Serial.println(result["answer"] | "No answer.");
+    Serial.println("===================");
+  }
+  else {
+    Serial.printf("[UNKNOWN] type: %s\n", type);
+    serializeJsonPretty(result, Serial); Serial.println();
+  }
 
-    Serial.println("\n========== AI RESPONSE ==========");
-    Serial.println(answer);
-    Serial.println("=================================");
-}
-else {
-    Serial.printf("[UNKNOWN RESPONSE] Result type: %s\n", type);
-    serializeJsonPretty(result, Serial);
-    Serial.println();
-}
-
-  Serial.println("==========================================================\n");
+  Serial.println("================================================\n");
   http.end();
   return true;
 }
 
-// Wi-Fi Connection & Hotspot Matcher
+// ============================================================
+//  Wi-Fi connection helper
+// ============================================================
 void connectToWiFi() {
   Serial.println("\n========================================");
-  Serial.println("       Wi-Fi Diagnostics & Connection   ");
+  Serial.println("   Wi-Fi Diagnostics & Connection");
   Serial.println("========================================");
 
   WiFi.disconnect(true);
@@ -499,130 +668,156 @@ void connectToWiFi() {
   WiFi.mode(WIFI_STA);
   WiFi.setSleep(false);
 
-  Serial.println("[1/3] Scanning for 2.4 GHz Wi-Fi networks in range...");
-  int numNetworks = WiFi.scanNetworks();
+  Serial.println("[1/3] Scanning for networks...");
+  int numNets = WiFi.scanNetworks();
 
   String matchedSSID = "";
-  int targetRSSI = 0;
-  int targetChannel = 0;
-  String targetTrimmed = String(WIFI_SSID);
-  targetTrimmed.trim();
+  int    targetRSSI  = 0;
+  int    targetCh    = 0;
+  String targetTrim  = String(WIFI_SSID); targetTrim.trim();
 
-  if (numNetworks <= 0) {
-    Serial.println("  -> No 2.4 GHz networks detected.");
+  if (numNets <= 0) {
+    Serial.println("  -> No networks found.");
   } else {
-    Serial.printf("  -> Found %d visible network(s):\n", numNetworks);
-    for (int i = 0; i < numNetworks; ++i) {
+    Serial.printf("  -> Found %d network(s):\n", numNets);
+    for (int i = 0; i < numNets; ++i) {
       String ssid = WiFi.SSID(i);
       int32_t rssi = WiFi.RSSI(i);
-      int32_t ch = WiFi.channel(i);
-      Serial.printf("     [%2d] \"%s\" (RSSI=%d dBm, Ch=%d)\n", i + 1, ssid.c_str(), rssi, ch);
-
-      String itemTrimmed = ssid;
-      itemTrimmed.trim();
-      if (itemTrimmed.equalsIgnoreCase(targetTrimmed) ||
-          itemTrimmed.startsWith("naveen") ||
-          itemTrimmed.startsWith("Naveen")) {
-        matchedSSID = ssid;
-        targetRSSI = rssi;
-        targetChannel = ch;
+      int32_t ch   = WiFi.channel(i);
+      Serial.printf("     [%2d] \"%s\" (RSSI=%d, Ch=%d)\n", i+1, ssid.c_str(), rssi, ch);
+      String itemTrim = ssid; itemTrim.trim();
+      if (itemTrim.equalsIgnoreCase(targetTrim) ||
+          itemTrim.startsWith("naveen") || itemTrim.startsWith("Naveen")) {
+        matchedSSID = ssid; targetRSSI = rssi; targetCh = ch;
       }
     }
   }
 
-  String ssidToConnect = matchedSSID.length() > 0 ? matchedSSID : String(WIFI_SSID);
-
-  if (matchedSSID.length() > 0) {
-    Serial.printf("\n[OK] Matched target network: \"%s\" (Ch: %d, RSSI: %d dBm)!\n",
-                  ssidToConnect.c_str(), targetChannel, targetRSSI);
-  } else {
-    Serial.printf("\n[!] Note: Target SSID \"%s\" not seen yet in scan, attempting direct connect...\n", WIFI_SSID);
-  }
+  String connectTo = matchedSSID.length() > 0 ? matchedSSID : String(WIFI_SSID);
+  if (matchedSSID.length() > 0)
+    Serial.printf("\n[OK] Matched: \"%s\" (Ch:%d, RSSI:%d)\n", connectTo.c_str(), targetCh, targetRSSI);
+  else
+    Serial.printf("\n[!] SSID \"%s\" not seen, attempting direct connect...\n", WIFI_SSID);
 
   WiFi.onEvent([](WiFiEvent_t event, WiFiEventInfo_t info) {
-    uint8_t reason = info.wifi_sta_disconnected.reason;
-    if (reason != lastLoggedReason) {
-      lastLoggedReason = reason;
-      Serial.printf("[Wi-Fi Event] Status: Disconnected (Reason %d: %s)\n",
-                    reason, getWiFiDisconnectReason(reason));
+    uint8_t r = info.wifi_sta_disconnected.reason;
+    if (r != lastLoggedReason) {
+      lastLoggedReason = r;
+      Serial.printf("[Wi-Fi] Disconnected (reason %d: %s)\n", r, getWiFiDisconnectReason(r));
     }
   }, ARDUINO_EVENT_WIFI_STA_DISCONNECTED);
 
-  Serial.printf("[2/3] Connecting to SSID: \"%s\"...\n", ssidToConnect.c_str());
-  WiFi.begin(ssidToConnect.c_str(), WIFI_PASSWORD);
+  Serial.printf("[2/3] Connecting to \"%s\"...\n", connectTo.c_str());
+  WiFi.begin(connectTo.c_str(), WIFI_PASSWORD);
 
-  int attempts = 0;
-  while (WiFi.status() != WL_CONNECTED && attempts < 12) {
-    delay(500);
-    Serial.print(".");
-    attempts++;
+  for (int i = 0; i < 12 && WiFi.status() != WL_CONNECTED; i++) {
+    delay(500); Serial.print(".");
   }
   Serial.println();
 
   if (WiFi.status() == WL_CONNECTED) {
-    Serial.println("\n[3/3] >>> Wi-Fi Connected Successfully! <<<");
-    Serial.printf("  SSID : %s | IP : %s | RSSI : %d dBm\n",
+    Serial.println("\n[3/3] >>> Wi-Fi Connected! <<<");
+    Serial.printf("  SSID: %s | IP: %s | RSSI: %d dBm\n",
                   WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
-    Serial.println("========================================\n");
   } else {
-    Serial.printf("\n[3/3] Connection attempt timed out (Status: %d). Wi-Fi turned off until next attempt.\n", (int)WiFi.status());
-    WiFi.disconnect(true); // Stop active retry spam
+    Serial.printf("\n[3/3] Timed out (status %d). Continuing offline.\n", (int)WiFi.status());
+    WiFi.disconnect(true);
   }
+  Serial.println("========================================\n");
 }
 
+// ============================================================
+//  SETUP
+// ============================================================
 void setup() {
   Serial.begin(115200);
 
-  pinMode(ACTUATOR_PIN, OUTPUT);
-  digitalWrite(ACTUATOR_PIN, LOW);
-
-  unsigned long t0 = millis();
-  while (!Serial && (millis() - t0 < 3000)) {
-    delay(10);
+  // Initialize all 5 Actuator Output pins
+  for (int i = 0; i < NUM_DEVICES; i++) {
+    pinMode(devices[i].pin, OUTPUT);
+    digitalWrite(devices[i].pin, LOW);
   }
+
+  // Sensor pins
+  pinMode(PIR_PIN, INPUT_PULLDOWN);
+
+  // DHT
+  dht.begin();
+
+  // Wait for serial monitor (up to 3 s)
+  unsigned long t0 = millis();
+  while (!Serial && millis() - t0 < 3000) delay(10);
   delay(500);
 
   Serial.println("\n========================================================");
-  Serial.println("  Smart Home: ESP32-S3 VAD & Wake Word Controller       ");
-  Serial.println("  Microphone: MAX4466 (GPIO 4 / ADC1_CH3)               ");
-  Serial.println("  Supported Wake Words: Computer, Jarvis, Alexa, etc.   ");
+  Serial.println("  Smart Home: ESP32-S3  |  Sensors + Risk Assessment   ");
+  Serial.println("  Sensors : DHT22(GPIO5) | PIR(GPIO6) | MQ-2(GPIO7)    ");
+  Serial.println("  Actuators: 5 Configured Devices                      ");
+  for (int i = 0; i < NUM_DEVICES; i++) {
+    Serial.printf("    - %s: \"%s\" on GPIO %d\n", devices[i].id, devices[i].name, devices[i].pin);
+  }
+#if ENABLE_MIC
+  Serial.println("  Mic     : MAX4466 (GPIO4 / ADC1_CH3) [ENABLED]       ");
+#else
+  Serial.println("  Mic     : MAX4466 [DISABLED - SENSOR MODE ACTIVE]    ");
+#endif
   Serial.println("========================================================");
 
+#if ENABLE_MIC
   if (!setupADC()) {
-    Serial.println("[FATAL] ADC setup failed. System halted.");
+    Serial.println("[FATAL] ADC setup failed — system halted.");
     while (true) delay(1000);
   }
-  Serial.println("[INIT] ADC continuous driver initialized successfully.");
+  Serial.println("[INIT] ADC ready.");
+#endif
 
   connectToWiFi();
 }
 
+// ============================================================
+//  LOOP
+// ============================================================
 void loop() {
-  // Check Wi-Fi status periodically
+  // 1. Read all sensors (non-blocking, interval-based)
+  readSensors();
+
+  // 2. Print sensor data + risk assessment (once per second)
+  printSensors();
+
+#if ENABLE_MIC
+  // 3. Wi-Fi status note
   if (WiFi.status() != WL_CONNECTED) {
-    Serial.println("\n[Wi-Fi NOTE] Wi-Fi is disconnected (VAD will operate in local test mode).");
+    static unsigned long lastWifiNote = 0;
+    if (millis() - lastWifiNote > 5000) {
+      lastWifiNote = millis();
+      Serial.println("[Wi-Fi] Disconnected — VAD running in local mode.");
+    }
   }
 
   Serial.println("--------------------------------------------------------");
-  Serial.println("[STATE] Ready. Waiting for Voice Activity (VAD)...");
+  Serial.println("[VAD] Waiting for voice activity...");
 
+  // 4. Run VAD — blocks until speech is captured or timeout
   if (!recordAudioWithVAD()) {
-    Serial.println("[VAD] Snippet discarded or no speech detected.");
-    delay(1000);
+    Serial.println("[VAD] No speech / too short. Retrying.");
+    delay(500);
     return;
   }
 
+  // 5. Send to server if online; otherwise local test mode
   if (WiFi.status() == WL_CONNECTED) {
     sendAudioAndProcessWakeWord();
   } else {
     Serial.println("\n>>> [LOCAL VAD TEST PASSED] <<<");
-    Serial.println("Speech was successfully detected by VAD and recorded into the WAV buffer!");
-    Serial.printf("Buffer details: %u bytes PCM WAV ready.\n", (unsigned)(WAV_HEADER_SIZE + readWavDataSize()));
-    Serial.println("To test Wake Word recognition on server, ensure your 2.4 GHz Wi-Fi hotspot is active.");
+    Serial.printf("WAV buffer ready: %u bytes.\n",
+                  (unsigned)(WAV_HEADER_SIZE + readWavDataSize()));
+    Serial.println("Connect to Wi-Fi hotspot to test wake-word recognition.");
     Serial.println("--------------------------------------------------------\n");
-    // Attempt non-blocking reconnect
     connectToWiFi();
   }
 
   delay(1500);
+#else
+  delay(50); // Fast sensor loop
+#endif
 }
