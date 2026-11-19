@@ -139,45 +139,6 @@ def transcribe_audio(audio_bytes: bytes) -> str:
     raise TimeoutError("Transcription timed out")
 
 
-DEVICE_CATALOG = [
-    {
-        "id": "device1",
-        "name": "bedroom light",
-        "aliases": ["bedroom light", "bedroom lamp", "device 1", "device1", "device one"],
-        "device": "light",
-        "room": "bedroom",
-    },
-    {
-        "id": "device2",
-        "name": "porch light",
-        "aliases": ["porch light", "outdoor light", "balcony light", "device 2", "device2", "device two"],
-        "device": "light",
-        "room": "porch",
-    },
-    {
-        "id": "device3",
-        "name": "kitchen light",
-        "aliases": ["kitchen light", "kitchen lamp", "dining light", "device 3", "device3", "device three"],
-        "device": "light",
-        "room": "kitchen",
-    },
-    {
-        "id": "device4",
-        "name": "bedroom fan",
-        "aliases": ["bedroom fan", "fan", "ceiling fan", "device 4", "device4", "device four"],
-        "device": "fan",
-        "room": "bedroom",
-    },
-    {
-        "id": "device5",
-        "name": "living room light",
-        "aliases": ["living room light", "living room lamp", "hall light", "device 5", "device5", "device five"],
-        "device": "light",
-        "room": "living room",
-    },
-]
-
-
 def classify_text(text: str) -> dict:
     original = text.strip()
     clean = original.lower()
@@ -195,21 +156,8 @@ def classify_text(text: str) -> dict:
             else "on"
         )
 
-        # 1. Match against 5 Actuator Devices
-        for entry in DEVICE_CATALOG:
-            for alias in entry["aliases"]:
-                if alias in clean:
-                    return {
-                        "type": "actuation",
-                        "target_device": entry["id"],
-                        "device_name": entry["name"],
-                        "device": entry["device"],
-                        "room": entry["room"],
-                        "action": action,
-                    }
-
-        # 2. Match generic device and room
         device = None
+
         if re.search(r"\b(light|lights|lamp)\b", clean):
             device = "light"
         elif re.search(r"\b(fan|fans)\b", clean):
@@ -217,30 +165,19 @@ def classify_text(text: str) -> dict:
 
         if device:
             room = None
+
             for room_name in (
                 "bedroom",
                 "living room",
                 "kitchen",
-                "porch",
                 "bathroom",
             ):
                 if room_name in clean:
                     room = room_name
                     break
 
-            # Try to associate generic with one of the 5 devices
-            matched_id = None
-            matched_name = None
-            for entry in DEVICE_CATALOG:
-                if entry["device"] == device and (room is None or entry["room"] == room):
-                    matched_id = entry["id"]
-                    matched_name = entry["name"]
-                    break
-
             return {
                 "type": "actuation",
-                "target_device": matched_id or "device1",
-                "device_name": matched_name or (f"{room} {device}" if room else device),
                 "device": device,
                 "room": room,
                 "action": action,
@@ -295,7 +232,7 @@ async def generate_general_answer(question: str) -> str:
 
     if not OPENAI_MODEL:
         return "The local AI model is not configured."
-
+``
     try:
         response = await openai_client.responses.create(
             model=OPENAI_MODEL,
