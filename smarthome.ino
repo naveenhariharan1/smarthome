@@ -16,6 +16,7 @@
 
 #include "esp_adc/adc_continuous.h"
 #include "driver/adc.h"
+#include "driver/i2s_std.h"
 #include <cstring>
 #include <algorithm>
 #include <cmath>
@@ -25,7 +26,7 @@
 // ============================================================
 const char* WIFI_SSID     = "naveen";
 const char* WIFI_PASSWORD = "123456789";
-const char* SERVER_URL    = "http://10.77.149.51:8000/voice";
+const char* SERVER_URL    = "http://10.63.180.51:8000/voice";
 
 // Set to true when microphone is wired up; false for sensor-only testing
 #define ENABLE_MIC        true
@@ -80,9 +81,19 @@ const int NUM_DEVICES = 5;
 #define TFT_MISO  13
 #define TFT_LED   48
 
+// ============================================================
+//  MAX98357A I2S SPEAKER PINS
+// ============================================================
+#define I2S_BCLK_PIN  15
+#define I2S_LRC_PIN   16
+#define I2S_DOUT_PIN  17
+
 SPIClass tftSPI(FSPI);
 Adafruit_ILI9341 tft(&tftSPI, TFT_DC, TFT_CS, TFT_RST);
-String g_voiceStatus = "Ready. Say 'Computer'...";
+String        g_voiceStatus        = "Listening for commands";
+bool          g_displayingAIAnswer = false;
+String        g_aiAnswerText       = "";
+unsigned long g_aiAnswerTime       = 0;
 
 // ============================================================
 //  CALIBRATION / RISK THRESHOLDS
@@ -105,12 +116,12 @@ const int      WAV_SIZE          = WAV_HEADER_SIZE + MAX_AUDIO_BYTES;
 
 const int      VAD_WINDOW_SAMPLES = 320;    // 20 ms window @ 16 kHz
 const int      PRE_ROLL_SAMPLES   = 3200;   // 200 ms pre-roll buffer
-const uint32_t SILENCE_END_MS     = 800;    // silence → stop recording
+const uint32_t SILENCE_END_MS     = 500;    // 500 ms silence → stop recording
 const uint32_t MIN_SPEECH_MS      = 250;    // minimum valid utterance
 const float    NOISE_ALPHA        = 0.05f;
-const float    NOISE_MULTIPLIER   = 1.35f;  // Balanced multiplier for MAX4466 voice detection
-const float    NOISE_MARGIN       = 12.0f;
-const float    MIN_RMS_THRESHOLD  = 18.0f;
+const float    NOISE_MULTIPLIER   = 1.30f;  // Balanced multiplier for MAX4466 voice detection
+const float    NOISE_MARGIN       = 10.0f;
+const float    MIN_RMS_THRESHOLD  = 18.0f;  // Restored responsive threshold
 
 // ============================================================
 //  GLOBALS
@@ -203,6 +214,7 @@ bool setupADC() {
   adc_continuous_handle_cfg_t hcfg = {};
   hcfg.max_store_buf_size = 16384;
   hcfg.conv_frame_size    = 256;
+  hcfg.flags.flush_pool   = 1;
 
   if (adc_continuous_new_handle(&hcfg, &adcHandle) != ESP_OK) {
     Serial.println("[ADC ERROR] adc_continuous_new_handle failed");
@@ -257,12 +269,109 @@ bool readAdcSample(uint16_t &sample, uint32_t timeoutMs) {
     }
     bufPos = bufBytes = 0;
     esp_err_t err = adc_continuous_read(adcHandle, adcBuf, sizeof(adcBuf), &bufBytes, timeoutMs);
-    if (err == ESP_ERR_TIMEOUT) return false;
     if (err != ESP_OK) {
-      Serial.printf("[ADC ERROR] read error: %d\n", err);
+      // Auto-recover from DMA buffer overflow or timeout
+      adc_continuous_stop(adcHandle);
+      adc_continuous_start(adcHandle);
       return false;
     }
   }
+}
+
+// ============================================================
+//  I2S AUDIO PLAYBACK (MAX98357A on GPIO 15, 16, 17)
+// ============================================================
+i2s_chan_handle_t tx_chan = NULL;
+
+bool setupI2S() {
+  i2s_chan_config_t chan_cfg = I2S_CHANNEL_DEFAULT_CONFIG(I2S_NUM_0, I2S_ROLE_MASTER);
+  chan_cfg.dma_desc_num = 8;
+  chan_cfg.dma_frame_num = 512; // 8 * 512 = 4096 frames DMA buffer (~256 ms of buffer)
+  if (i2s_new_channel(&chan_cfg, &tx_chan, NULL) != ESP_OK) {
+    Serial.println("[I2S ERROR] i2s_new_channel failed");
+    return false;
+  }
+
+  i2s_std_config_t std_cfg = {
+    .clk_cfg = I2S_STD_CLK_DEFAULT_CONFIG(16000),
+    .slot_cfg = I2S_STD_PHILIPS_SLOT_DEFAULT_CONFIG(I2S_DATA_BIT_WIDTH_16BIT, I2S_SLOT_MODE_STEREO),
+    .gpio_cfg = {
+      .mclk = I2S_GPIO_UNUSED,
+      .bclk = (gpio_num_t)I2S_BCLK_PIN,
+      .ws   = (gpio_num_t)I2S_LRC_PIN,
+      .dout = (gpio_num_t)I2S_DOUT_PIN,
+      .din  = I2S_GPIO_UNUSED,
+      .invert_flags = {
+        .mclk_inv = false,
+        .bclk_inv = false,
+        .ws_inv   = false,
+      },
+    },
+  };
+
+  if (i2s_channel_init_std_mode(tx_chan, &std_cfg) != ESP_OK) {
+    Serial.println("[I2S ERROR] i2s_channel_init_std_mode failed");
+    return false;
+  }
+  if (i2s_channel_enable(tx_chan) != ESP_OK) {
+    Serial.println("[I2S ERROR] i2s_channel_enable failed");
+    return false;
+  }
+  Serial.println("[INIT] I2S MAX98357A speaker ready (16kHz Stereo on pins 15, 16, 17).");
+  return true;
+}
+
+void playAudioUrl(const char* urlPath) {
+  if (!tx_chan || !urlPath || strlen(urlPath) == 0) return;
+  String fullUrl = String("http://10.63.180.51:8000") + urlPath;
+  Serial.printf("[AUDIO] Streaming: %s\n", fullUrl.c_str());
+  HTTPClient audioHttp;
+  audioHttp.begin(fullUrl);
+  audioHttp.setTimeout(5000);
+  int code = audioHttp.GET();
+  if (code == 200) {
+    WiFiClient *stream = audioHttp.getStreamPtr();
+    // Skip 44-byte WAV header
+    uint8_t header[44];
+    int headerRead = 0;
+    while (headerRead < 44 && (stream->connected() || stream->available())) {
+      if (stream->available()) {
+        header[headerRead++] = stream->read();
+      } else {
+        delay(1);
+      }
+    }
+
+    // Pre-buffer 4096 bytes before starting playback to prevent underruns
+    unsigned long waitStart = millis();
+    while (stream->available() < 4096 && stream->connected() && millis() - waitStart < 200) {
+      delay(5);
+    }
+
+    // Read in strict 4-byte aligned blocks (16-bit stereo = 4 bytes per frame)
+    uint8_t pcmBuf[1024]; // 1024 bytes = 256 stereo frames
+    size_t bytes_written = 0;
+    g_voiceStatus = "Speaking...";
+    while (stream->connected() || stream->available()) {
+      int avail = stream->available();
+      if (avail >= 4) {
+        // Read strictly in multiples of 4 bytes!
+        int toRead = min(avail, (int)sizeof(pcmBuf));
+        toRead -= (toRead % 4); // Always align to 4-byte stereo frame boundary!
+        int readBytes = stream->readBytes(pcmBuf, toRead);
+        if (readBytes > 0) {
+          i2s_channel_write(tx_chan, pcmBuf, readBytes, &bytes_written, portMAX_DELAY);
+        }
+      } else {
+        delay(2);
+      }
+    }
+    Serial.println("[AUDIO] Playback finished.");
+    delay(250); // Pause so MAX4466 microphone does not pick up trailing room echo
+  } else {
+    Serial.printf("[AUDIO ERROR] HTTP GET returned code %d\n", code);
+  }
+  audioHttp.end();
 }
 
 // ============================================================
@@ -503,7 +612,49 @@ void updateDynamicUI() {
     }
   }
 
-  // 6. Bottom Bar Line 1: Voice Assistant Status (y=198)
+  // 6. Bottom Bar: AI Answer Display (Multi-line Yellow) or Standard Status
+  static bool wasAIAnswer = false;
+  if (g_displayingAIAnswer) {
+    // Automatically return to voice screen after 6 seconds
+    if (millis() - g_aiAnswerTime > 6000) {
+      g_displayingAIAnswer = false;
+    }
+  }
+
+  if (g_displayingAIAnswer) {
+    wasAIAnswer = true;
+    tft.setTextSize(1);
+    tft.setTextColor(ILI9341_YELLOW, ILI9341_BLACK);
+    
+    // Line 1 (y=195)
+    tft.setCursor(14, 195);
+    String l1 = "AI: " + g_aiAnswerText.substring(0, 44);
+    char b1[52];
+    snprintf(b1, sizeof(b1), "%-48.48s", l1.c_str());
+    tft.print(b1);
+    
+    // Line 2 (y=207)
+    tft.setCursor(14, 207);
+    String l2 = (g_aiAnswerText.length() > 44) ? g_aiAnswerText.substring(44, 92) : "";
+    char b2[52];
+    snprintf(b2, sizeof(b2), "%-48.48s", l2.c_str());
+    tft.print(b2);
+
+    // Line 3 (y=219)
+    tft.setCursor(14, 219);
+    String l3 = (g_aiAnswerText.length() > 92) ? g_aiAnswerText.substring(92, 140) : "";
+    char b3[52];
+    snprintf(b3, sizeof(b3), "%-48.48s", l3.c_str());
+    tft.print(b3);
+    return;
+  } else if (wasAIAnswer) {
+    wasAIAnswer = false;
+    tft.fillRect(9, 191, 302, 42, ILI9341_BLACK);
+    lastVoice = "";
+    lastRisk = "";
+  }
+
+  // Standard Bottom Bar Line 1: Voice Assistant Status (y=198)
   if (force || g_voiceStatus != lastVoice) {
     lastVoice = g_voiceStatus;
     tft.setTextSize(1);
@@ -514,7 +665,7 @@ void updateDynamicUI() {
     tft.print(vBuf);
   }
 
-  // 7. Bottom Bar Line 2: System / Proximity Alert Status (y=214)
+  // Standard Bottom Bar Line 2: System / Proximity Alert Status (y=214)
   String riskReason;
   bool isRisk = assessRisk(riskReason);
   if (force || riskReason != lastRisk) {
@@ -577,7 +728,7 @@ bool recordAudioWithVAD() {
   int   calibWindows = 30;
   int   aboveCount   = 0;
 
-  g_voiceStatus = "Listening for 'Computer'...";
+  g_voiceStatus = "Listening for commands";
   Serial.println("[VAD] Listening... Speak a wake word + command.");
 
   bool speechStarted = false;
@@ -625,7 +776,8 @@ bool recordAudioWithVAD() {
 
     if (rms > threshold) {
       speechStarted = true;
-      g_voiceStatus = "Hearing speech! Recording...";
+      g_displayingAIAnswer = false;
+      g_voiceStatus = "Recording...";
       Serial.printf("[VAD TRIGGER] Speech detected! Window RMS: %.1f (Threshold: %.1f)\n", rms, threshold);
     } else {
       // Only adapt noise floor to quiet sound, avoid absorbing speech
@@ -645,6 +797,8 @@ bool recordAudioWithVAD() {
   uint32_t silenceStartMs = 0;
   bool     silenceTiming  = false;
   int      lowWindows     = 0;
+  int      syllablePeaks  = 0;
+  bool     inPeak         = false;
 
   Serial.println("[VAD RECORDING] Recording utterance...");
 
@@ -665,6 +819,16 @@ bool recordAudioWithVAD() {
     float rms    = calculateWindowRms(window, got, dcMean);
     float threshold = max(MIN_RMS_THRESHOLD, noiseRms * NOISE_MULTIPLIER + NOISE_MARGIN);
 
+    // Syllable peak detection: track natural phonetic energy transitions
+    float peakThresh = max(MIN_RMS_THRESHOLD * 1.15f, noiseRms * 1.35f + NOISE_MARGIN);
+    float dipThresh  = max(MIN_RMS_THRESHOLD * 0.85f, noiseRms * 1.05f + NOISE_MARGIN * 0.5f);
+    if (!inPeak && rms > peakThresh) {
+      inPeak = true;
+      syllablePeaks++;
+    } else if (inPeak && rms < dipThresh) {
+      inPeak = false;
+    }
+
     for (int i = 0; i < got && count < NUM_SAMPLES; i++)
       wavSamples[count++] = window[i];
 
@@ -684,10 +848,19 @@ bool recordAudioWithVAD() {
     }
   }
 
-  if (count < (int)(SAMPLE_RATE * 0.3f)) {
-    Serial.println("[VAD] Snippet too short (<300 ms). Discarding.");
+  if (count < (int)(SAMPLE_RATE * 1.0f)) {
+    Serial.println("[VAD] Snippet too short (<1.0 s). Discarding accidental noise.");
+    g_voiceStatus = "Listening for commands";
     return false;
   }
+
+  if (syllablePeaks < 3) {
+    Serial.printf("[VAD REJECTED] Only %d syllable peak(s) detected (monotone/hum). Discarding.\n", syllablePeaks);
+    g_voiceStatus = "Listening for commands";
+    return false;
+  }
+
+  Serial.printf("[VAD SPEECH VALIDATED] %d syllable peaks detected.\n", syllablePeaks);
 
   // Phase 4 — DC removal + scale
   int64_t sum = 0;
@@ -701,6 +874,7 @@ bool recordAudioWithVAD() {
 
   uint32_t audioBytes = (uint32_t)count * 2;
   writeWavHeader(wavData, audioBytes);
+  g_voiceStatus = "Processing...";
   Serial.printf("[VAD COMPLETE] %d samples (%.2f s), %u bytes WAV\n",
                 count, (float)count / SAMPLE_RATE,
                 (unsigned)(WAV_HEADER_SIZE + audioBytes));
@@ -719,7 +893,7 @@ bool sendAudioAndProcessWakeWord() {
 
   http.setTimeout(120000);
   http.addHeader("Content-Type", "audio/wav");
-  g_voiceStatus = "Sending to AI server...";
+  g_voiceStatus = "Processing...";
   Serial.println("[HTTP] Sending WAV to server...");
 
   uint32_t audioBytes = readWavDataSize();
@@ -749,7 +923,11 @@ bool sendAudioAndProcessWakeWord() {
   Serial.printf("Transcript : \"%s\"\n", transcript);
 
   if (!wakeWordDetected) {
-    g_voiceStatus = "Wake word missed ('Computer')";
+    if (strlen(transcript) > 0) {
+      g_voiceStatus = "Heard: \"" + String(transcript) + "\"";
+    } else {
+      g_voiceStatus = "No words detected (Speak louder)";
+    }
     Serial.println(">>> [WAKE WORD REJECTED] <<<");
     if (strlen(message) > 0) Serial.printf("Note: %s\n", message);
     Serial.println("Hint: start with 'Computer', 'Jarvis', or 'Alexa'.");
@@ -842,6 +1020,12 @@ bool sendAudioAndProcessWakeWord() {
                       devices[0].id, devices[0].name, devices[0].pin, turnOn ? "ON" : "OFF");
       }
     }
+
+    // Play spoken confirmation through speaker!
+    const char* speakUrl = result["speak_url"] | "";
+    if (strlen(speakUrl) > 0) {
+      playAudioUrl(speakUrl);
+    }
   }
   else if (strcmp(type, "sensor_query") == 0) {
     const char* param = result["parameter"] | "";
@@ -850,9 +1034,20 @@ bool sendAudioAndProcessWakeWord() {
     Serial.printf("[SENSOR REPLY] %s: %.1f %s\n", param, val, unit);
   }
   else if (strcmp(type, "general_query") == 0) {
-    Serial.println("\n=== AI RESPONSE ===");
-    Serial.println(result["answer"] | "No answer.");
-    Serial.println("===================");
+    const char* ans = result["answer"] | "No answer.";
+    Serial.println("\n================ AI RESPONSE ================");
+    Serial.println(ans);
+    Serial.println("=============================================\n");
+    g_aiAnswerText = String(ans);
+    g_aiAnswerTime = millis();
+    g_displayingAIAnswer = true;
+    tft.fillRect(10, 192, 300, 40, ILI9341_BLACK);
+
+    // Play AI Answer through speaker!
+    const char* speakUrl = result["speak_url"] | "";
+    if (strlen(speakUrl) > 0) {
+      playAudioUrl(speakUrl);
+    }
   }
   else {
     Serial.printf("[UNKNOWN] type: %s\n", type);
@@ -950,12 +1145,12 @@ void connectToWiFi() {
   Serial.println();
 
   if (WiFi.status() == WL_CONNECTED) {
-    g_voiceStatus = "Ready. Say 'Computer'...";
+    g_voiceStatus = "Listening for commands";
     Serial.println("\n[3/3] >>> Wi-Fi Connected! <<<");
     Serial.printf("  SSID: %s | IP: %s | RSSI: %d dBm\n",
                   WiFi.SSID().c_str(), WiFi.localIP().toString().c_str(), WiFi.RSSI());
   } else {
-    g_voiceStatus = "Offline. Ready: 'Computer'";
+    g_voiceStatus = "Offline: Listening for commands";
     Serial.printf("\n[3/3] Timed out (status %d). Continuing offline.\n", (int)WiFi.status());
     WiFi.disconnect(true);
   }
@@ -1030,6 +1225,8 @@ void setup() {
 #endif
   Serial.println("========================================================");
 
+  connectToWiFi();
+
 #if ENABLE_MIC
   if (!setupADC()) {
     Serial.println("[FATAL] ADC setup failed — system halted.");
@@ -1037,9 +1234,8 @@ void setup() {
     while (true) delay(1000);
   }
   Serial.println("[INIT] ADC ready.");
+  setupI2S();
 #endif
-
-  connectToWiFi();
 }
 
 // ============================================================
@@ -1077,7 +1273,11 @@ void loop() {
     connectToWiFi();
   }
 
-  delay(1500);
+  // Rapid 100 ms recovery delay — mic stays continuously ready
+  delay(100);
+  if (!g_displayingAIAnswer) {
+    g_voiceStatus = "Listening for commands";
+  }
 #else
   delay(100);
 #endif
