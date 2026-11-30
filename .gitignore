@@ -1,7 +1,21 @@
 .env
 *.env
+mcu_secrets.h
+**/mcu_secrets.h
 __pycache__/
 *.pyc
+.pytest_cache/
 .venv/
 venv/
 *.wav
+*.apk
+build/
+audio_cache/
+backup/
+report/Final Report_ID1050A_2026_Gr24*
+report/Ionic Thruster Report.pdf
+report/Final_Report_ID1050A_2026_SmartHome*
+report/*_v2.*
+report/report format.docx
+SmartHome_Premium_v3_Build_Package.zip
+SmartHome_HomeServer_v4.zip

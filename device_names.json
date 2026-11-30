@@ -1,0 +1,102 @@
+{
+  "device1": {
+    "id": "device1",
+    "name": "bedroom life",
+    "device": "light",
+    "room": "bedroom",
+    "aliases": [
+      "device 1",
+      "device1",
+      "bedroom light",
+      "bed room light",
+      "first device",
+      "light 1",
+      "study light",
+      "the study",
+      "bedroom",
+      "bedroom life"
+    ]
+  },
+  "device2": {
+    "id": "device2",
+    "name": "porch light",
+    "device": "light",
+    "room": "balcony",
+    "aliases": [
+      "device 2",
+      "device2",
+      "second device",
+      "light 2",
+      "second light",
+      "porch light",
+      "porch",
+      "the porch",
+      "outdoor light",
+      "outside light",
+      "outdoor",
+      "outside",
+      "balcony light",
+      "balcony",
+      "gate light",
+      "gate",
+      "garden light",
+      "garden",
+      "front light",
+      "door light",
+      "entry light",
+      "entrance light",
+      "patio light",
+      "patio",
+      "veranda light",
+      "veranda",
+      "torch light",
+      "port light",
+      "post light",
+      "power slide",
+      "power slider",
+      "power light"
+    ]
+  },
+  "device3": {
+    "id": "device3",
+    "name": "kitchen light",
+    "device": "light",
+    "room": "kitchen",
+    "aliases": [
+      "device 3",
+      "device3",
+      "kitchen light",
+      "third device",
+      "light 3"
+    ]
+  },
+  "device4": {
+    "id": "device4",
+    "name": "bedroom fan",
+    "device": "fan",
+    "room": "bedroom",
+    "aliases": [
+      "device 4",
+      "device4",
+      "bedroom fan",
+      "bed room fan",
+      "fan",
+      "fourth device"
+    ]
+  },
+  "device5": {
+    "id": "device5",
+    "name": "living room light",
+    "device": "light",
+    "room": "living room",
+    "aliases": [
+      "device 5",
+      "device5",
+      "living room light",
+      "hall light",
+      "fifth device",
+      "light 5",
+      "living room"
+    ]
+  }
+}

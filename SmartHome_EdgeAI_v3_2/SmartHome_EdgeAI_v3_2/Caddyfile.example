@@ -1,0 +1,13 @@
+# LAN only. Replace with a domain for which you control a trusted certificate.
+# Configure your home router/DNS to resolve this name to the Python host's LAN IP.
+# Use a DNS-01 certificate or provision the certificate/key yourself.
+# Never expose existing unauthenticated server.py routes through the proxy.
+https://home.example.com {
+    tls /etc/caddy/certs/fullchain.pem /etc/caddy/certs/privkey.pem
+    handle /smarthome/* {
+        reverse_proxy 127.0.0.1:8000
+    }
+    handle {
+        respond 404
+    }
+}

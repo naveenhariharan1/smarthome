@@ -1,0 +1,4 @@
+SmartHome v3.0 Porcelain / Bento — browser preview
+Chromium via Playwright, self-contained HTML loaded using set_content (file URL navigation blocked by environment policy).
+PASS: five appliance tiles, toggle, all off, missing sensors, navigation, advanced setup, gas alert, acknowledgment without clearing active warning, offline locking, narrow 320px width, intro replay and skip. No JS exceptions.
+Screenshots at 414 x 896. Flutter compile/widget tests not executed; SDK unavailable.

@@ -1,0 +1,3 @@
+python -m pytest -q
+17 passed in 5.43s
+Existing backend tests, simulated/mocked hardware; not live integration.

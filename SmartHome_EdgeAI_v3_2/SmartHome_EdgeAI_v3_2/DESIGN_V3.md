@@ -1,0 +1,4 @@
+# Porcelain / Bento design
+Light-first, warm off-white (#F5F4EF), white surfaces, indigo (#2448C5), semantic green/amber/red. The primary interface contains Home, Safety, Settings with persistent voice action. Advanced Wi-Fi, BLE and serial setup remain under Settings. Room tiles use pastel colors only when active, with explicit textual state. The existing HomePulse icon is retained for brand continuity. Intro colors changed to match the light palette; reduced-motion/skip preserved.
+
+The browser mock is interactive but simulated. Native Flutter follows the same design system; the browser illustration is a custom SVG, while native uses a Material home icon. Layout wraps based on width and text scaling. Backend, connector and AI code unchanged. Native compilation, physical integration and background push alerts remain unverified or pending as described in README.
